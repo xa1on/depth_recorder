@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -175,6 +176,146 @@ void test_shared_log_ring() {
     CHECK(log.snapshot(ver, snap));
     CHECK(snap.find(L"[VK] hello 42") != std::wstring::npos);
     CHECK(!log.snapshot(ver, snap));
+
+    // Concurrent drain_shared safety smoke test
+    for (int i = 0; i < 16; ++i) dr::log_push(&cfg, "T", "msg %d", i);
+    std::thread t1([&] { for (int i = 0; i < 32; ++i) log.drain_shared(&cfg); });
+    std::thread t2([&] { for (int i = 0; i < 32; ++i) log.drain_shared(&cfg); });
+    t1.join();
+    t2.join();
+}
+
+void test_depth_selection_and_config_atomics() {
+    dr::SharedConfig cfg{};
+    CHECK(std::fabs(dr::read_z_near(&cfg) - 0.1f) < 1e-6f);
+    CHECK(std::fabs(dr::read_z_far(&cfg) - 500.0f) < 1e-4f);
+    dr::write_z_near(&cfg, 0.25f);
+    dr::write_z_far(&cfg, 1234.5f);
+    CHECK(std::fabs(dr::read_z_near(&cfg) - 0.25f) < 1e-6f);
+    CHECK(std::fabs(dr::read_z_far(&cfg) - 1234.5f) < 1e-3f);
+
+    // Key-pinned depth selection survives rank swaps and advances cleanly on cycle.
+    dr::DepthSelection sel{};
+    dr::DepthCandidate out{};
+    std::vector<dr::DepthCandidate> frame1 = {
+        {0xAAA, 1920, 1080, 100, 0, 0, 1, {}},
+        {0xBBB, 1920, 1080, 50, 0, 0, 1, {}},
+    };
+    CHECK(dr::select_depth_candidate(frame1, &cfg, sel, out));
+    CHECK(out.key == 0xAAA && sel.pinned_key == 0xAAA && cfg.selected_depth_index == 0);
+
+    // Swap draw-call ranking: pinned key 0xAAA must stay selected (index updates to 1).
+    std::vector<dr::DepthCandidate> frame2 = {
+        {0xBBB, 1920, 1080, 120, 0, 0, 2, {}},
+        {0xAAA, 1920, 1080, 80, 0, 0, 2, {}},
+    };
+    CHECK(dr::select_depth_candidate(frame2, &cfg, sel, out));
+    CHECK(out.key == 0xAAA && sel.pinned_key == 0xAAA && cfg.selected_depth_index == 1);
+    CHECK(dr::active_depth_key_for_clear(frame2, sel) == 0xAAA);
+
+    // User cycles once -> moves from index 1 (0xAAA) to index 0 (0xBBB).
+    sel.pending_cycles = 1;
+    CHECK(dr::select_depth_candidate(frame2, &cfg, sel, out));
+    CHECK(out.key == 0xBBB && sel.pinned_key == 0xBBB && cfg.selected_depth_index == 0);
+
+    // If pinned key disappears, falls back to top-ranked candidate.
+    std::vector<dr::DepthCandidate> frame3 = {
+        {0xCCC, 1920, 1080, 90, 0, 0, 3, {}},
+    };
+    CHECK(dr::select_depth_candidate(frame3, &cfg, sel, out));
+    CHECK(out.key == 0xCCC && sel.pinned_key == 0xCCC);
+
+    // DetourScope active-call counter round-trip
+    CHECK(dr::active_detours().load() == 0);
+    {
+        dr::DetourScope d1;
+        CHECK(dr::active_detours().load() == 1);
+        {
+            dr::DetourScope d2;
+            CHECK(dr::active_detours().load() == 2);
+        }
+        CHECK(dr::active_detours().load() == 1);
+    }
+    CHECK(dr::active_detours().load() == 0);
+
+    // Auto depth config: OpenGL sets standard-Z (reversed_z=false) & linearize=true,
+    // and dark/bright previews both converge immediately to ~0.5 mid-gray in 1 click.
+    {
+        const auto gl_init = dr::compute_auto_depth_config(2, false, true, 0.1f, 500.0f, {});
+        CHECK(gl_init.linearize && !gl_init.reversed_z);
+
+        // Dark DX11 preview (median ~20/255 at R=5000): must brighten to ~0.5, not darken!
+        const float raw_d = 1.0f - 0.99746f; // reversed-Z hardware depth
+        const uint8_t cur_luma = dr::to_u8(dr::linearize_depth(raw_d, 0.1f, 500.0f, true));
+        CHECK(cur_luma < 30);
+        std::vector<uint8_t> dark_lumas(128, cur_luma);
+        const auto fixed_dark = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, dark_lumas);
+        const float after_dark = dr::linearize_depth(raw_d, fixed_dark.z_near, fixed_dark.z_far, fixed_dark.reversed_z);
+        CHECK(fixed_dark.linearize && fixed_dark.reversed_z);
+        CHECK(std::fabs(after_dark - 0.5f) < 0.05f);
+
+        // Bright OpenGL preview (median ~230/255 at R=300): must darken to ~0.5, not brighten!
+        const float gl_raw = 0.9996f;
+        const uint8_t gl_luma = dr::to_u8(dr::linearize_depth(gl_raw, 0.5f, 150.0f, false));
+        CHECK(gl_luma > 210);
+        std::vector<uint8_t> bright_lumas(128, gl_luma);
+        const auto fixed_bright = dr::compute_auto_depth_config(2, true, false, 0.5f, 150.0f, bright_lumas);
+        const float after_bright = dr::linearize_depth(gl_raw, fixed_bright.z_near, fixed_bright.z_far, fixed_bright.reversed_z);
+        CHECK(fixed_bright.linearize && !fixed_bright.reversed_z);
+        CHECK(std::fabs(after_bright - 0.5f) < 0.05f);
+
+        // Clipped all-black preview must decrease ratio R (brighten), never increase R!
+        std::vector<uint8_t> all_black(128, 0);
+        const auto unclipped = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, all_black);
+        CHECK((unclipped.z_far / unclipped.z_near) < (500.0f / 0.1f));
+
+        // Raw preview (e.g. Rgb24Lossless where cur_linearize=false): DX11 reversed-Z raw depth ~0.005
+        const uint8_t raw_luma = dr::to_u8(0.008f); // ~2/255
+        std::vector<uint8_t> raw_lumas(128, raw_luma);
+        const auto fixed_raw = dr::compute_auto_depth_config(1, false, true, 0.1f, 500.0f, raw_lumas);
+        const float after_raw = dr::linearize_depth(static_cast<float>(raw_luma) / 255.0f,
+                                                    fixed_raw.z_near, fixed_raw.z_far, fixed_raw.reversed_z);
+        CHECK(fixed_raw.linearize && fixed_raw.reversed_z);
+        CHECK(std::fabs(after_raw - 0.5f) < 0.05f);
+    }
+
+    // Initial cycle_depth_seq sync on newly attached hook must NOT advance depth candidate.
+    {
+        dr::SharedConfig cfg_cycle{};
+        cfg_cycle.cycle_depth_seq = 5;
+        dr::DepthSelection sel_new{};
+        int64_t last_qpc = 0;
+        double smoothed_fps = 0.0;
+        int64_t now_qpc = 0;
+        dr::tick_fps_and_telemetry(&cfg_cycle, 1, last_qpc, dr::qpc_frequency(), smoothed_fps, sel_new, now_qpc);
+        CHECK(sel_new.last_cycle_seq == 5 && sel_new.pending_cycles == 0);
+        cfg_cycle.cycle_depth_seq = 6;
+        dr::tick_fps_and_telemetry(&cfg_cycle, 1, last_qpc, dr::qpc_frequency(), smoothed_fps, sel_new, now_qpc);
+        CHECK(sel_new.last_cycle_seq == 6 && sel_new.pending_cycles == 1);
+    }
+
+    // Changing capture_generation resets preview cadence so the new preview arrives immediately.
+    {
+        dr::SharedConfig cfg_cad{};
+        cfg_cad.preview_enabled = 1;
+        cfg_cad.capture_generation = 1;
+        dr::IpcRing ring;
+        CHECK(ring.open_or_create(true));
+        ring.reset_indices();
+        dr::CaptureCadence cadence{};
+        const int64_t freq = dr::qpc_frequency();
+        const int64_t t0 = 1000000;
+        const auto d1 = dr::decide_capture(&cfg_cad, ring, true, t0, freq, cadence);
+        CHECK(d1.capture_now() && d1.is_preview);
+        // 1ms later on same generation: throttled
+        const auto d2 = dr::decide_capture(&cfg_cad, ring, true, t0 + freq / 1000, freq, cadence);
+        CHECK(!d2.capture_now());
+        // 1ms later on new generation: fires immediately
+        cfg_cad.capture_generation = 2;
+        const auto d3 = dr::decide_capture(&cfg_cad, ring, true, t0 + freq / 1000, freq, cadence);
+        CHECK(d3.capture_now() && d3.is_preview);
+        ring.close();
+    }
 }
 
 void test_target_selection() {
@@ -322,6 +463,7 @@ int main(int argc, char**) {
         test_slot_tracker();
         test_frame_inbox_and_fitter();
         test_shared_log_ring();
+        test_depth_selection_and_config_atomics();
         if (argc > 1) return 0;
         const auto ffmpeg = dr::VideoEncoder::find_ffmpeg();
         if (ffmpeg.empty()) {

@@ -10,9 +10,6 @@
 #include <cwchar>
 #include <cstdint>
 #include <cstring>
-#ifdef DEPTH_RECORDER_GPU_PROBE
-#include "dx11_gpu_probe.h"
-#endif
 
 using Microsoft::WRL::ComPtr;
 
@@ -66,12 +63,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     const auto rate = sample_option(L"DEPTH_RECORDER_SAMPLE_FPS", 0);
     const auto depth_padding = sample_option(L"DEPTH_RECORDER_SAMPLE_DEPTH_PADDING", 0);
     const bool offscreen = sample_option(L"DEPTH_RECORDER_SAMPLE_OFFSCREEN", 0, 1) != 0;
-#ifdef DEPTH_RECORDER_GPU_PROBE
-    wchar_t probe_output[MAX_PATH]{};
-    const auto probe_output_length = GetEnvironmentVariableW(L"DEPTH_RECORDER_SAMPLE_GPU_PROBE", probe_output, MAX_PATH);
-    if (probe_output_length >= MAX_PATH) return 5;
-    const bool gpu_probe_enabled = probe_output_length != 0;
-#endif
     RECT rc{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     AdjustWindowRect(&rc, WS_OVERLAPPEDWINDOW, FALSE);
     const int right = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -150,13 +141,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     dtd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
     dtd.SampleDesc = scd.SampleDesc;
     dtd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
-#ifdef DEPTH_RECORDER_GPU_PROBE
-    if (gpu_probe_enabled) {
-        if (render_percent != 100 || depth_padding || dtd.SampleDesc.Count != 1 || second_swap) return 5;
-        dtd.Format = DXGI_FORMAT_R24G8_TYPELESS;
-        dtd.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
-    }
-#endif
     ComPtr<ID3D11Texture2D> depth_tex;
     ComPtr<ID3D11DepthStencilView> dsv;
     ComPtr<ID3D11RenderTargetView> scaled_rtv;
@@ -183,21 +167,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     const auto gap_ms = sample_option(L"DEPTH_RECORDER_SAMPLE_GAP_MS", 0);
     const auto gap_start_ms = sample_option(L"DEPTH_RECORDER_SAMPLE_GAP_START_MS", 1200);
     const auto report_seconds = sample_option(L"DEPTH_RECORDER_SAMPLE_REPORT_SECONDS", 30);
-#ifdef DEPTH_RECORDER_GPU_PROBE
-    const auto probe_fps = sample_option(L"DEPTH_RECORDER_SAMPLE_GPU_FPS", 120);
-    Dx11GpuProbe probe;
-    ComPtr<ID3D11ShaderResourceView> probe_depth;
-    uint64_t next_probe_slot = 0;
-    if (gpu_probe_enabled) {
-        if (resize_ms || gap_ms || probe_fps > 240) return 5;
-        D3D11_SHADER_RESOURCE_VIEW_DESC view{};
-        view.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-        view.Texture2D.MipLevels = 1;
-        if (FAILED(dev->CreateShaderResourceView(depth_tex.Get(), &view, &probe_depth)) ||
-            !probe.start(dev.Get(), ctx.Get(), width, height, probe_fps, probe_output)) return 5;
-    }
-#endif
     wchar_t report_path[MAX_PATH]{};
     GetEnvironmentVariableW(L"DEPTH_RECORDER_SAMPLE_REPORT", report_path, MAX_PATH);
     std::vector<int64_t> presents;
@@ -293,18 +262,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 const D3D11_BOX viewport{0, 0, 0, width, height, 1};
                 ctx->CopySubresourceRegion(bb.Get(), 0, 0, 0, 0, padded_color.Get(), 0, &viewport);
             }
-#ifdef DEPTH_RECORDER_GPU_PROBE
-            if (gpu_probe_enabled) {
-                probe.poll();
-                LARGE_INTEGER now{};
-                QueryPerformanceCounter(&now);
-                const auto slot = static_cast<uint64_t>(now.QuadPart - clock_origin.QuadPart) * probe_fps / qpc_frequency.QuadPart;
-                if (slot >= next_probe_slot && slot < static_cast<uint64_t>(report_seconds) * probe_fps) {
-                    probe.capture(bb.Get(), probe_depth.Get(), frame);
-                    next_probe_slot = slot + 1;
-                }
-            }
-#endif
             if (report_path[0]) {
                 LARGE_INTEGER now{};
                 QueryPerformanceCounter(&now);
@@ -345,14 +302,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
                 }
             }
         }
-#ifdef DEPTH_RECORDER_GPU_PROBE
-        if (gpu_probe_enabled && elapsed >= report_seconds * 1000ULL) break;
-#endif
     }
     if (timer) CloseHandle(timer);
-#ifdef DEPTH_RECORDER_GPU_PROBE
-    if (gpu_probe_enabled && !probe.finish()) return 6;
-#endif
     return 0;
 }
 

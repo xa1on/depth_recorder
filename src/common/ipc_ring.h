@@ -110,15 +110,6 @@ public:
         SetEvent(event_);
     }
 
-    bool try_push(const FrameHeader& hdr, const void* color_data, const void* depth_data) {
-        uint8_t* dst_payload = begin_push(hdr.color_bytes + hdr.depth_bytes);
-        if (!dst_payload) return false;
-        if (hdr.color_bytes && color_data) std::memcpy(dst_payload, color_data, hdr.color_bytes);
-        if (hdr.depth_bytes && depth_data) std::memcpy(dst_payload + hdr.color_bytes, depth_data, hdr.depth_bytes);
-        commit_push(hdr);
-        return true;
-    }
-
     // Returns pointer to slot; caller MUST call release_pop() after consuming.
     const uint8_t* try_peek(FrameHeader& out_hdr) const {
         if (!ctrl_) return nullptr;

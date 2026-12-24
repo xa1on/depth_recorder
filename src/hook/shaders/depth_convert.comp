@@ -43,11 +43,7 @@ void main() {
     }
 
     ivec2 src = ivec2((vec2(gid) + 0.5) * pc.source_scale + pc.source_offset);
-#ifdef DEPTH_MSAA
     float d_raw = clamp(texelFetch(uDepthTex, src, 0).r, 0.0, 1.0);
-#else
-    float d_raw = clamp(texelFetch(uDepthTex, src, 0).r, 0.0, 1.0);
-#endif
 
     if (pc.mode == 0u) {
         float d = (pc.linearize != 0u) ? linearize_depth(d_raw) : d_raw;

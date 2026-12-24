@@ -7,20 +7,21 @@
 namespace dr {
 
 inline constexpr const wchar_t* kVkImplicitLayersSubkey = LR"(SOFTWARE\Khronos\Vulkan\ImplicitLayers)";
+inline constexpr const wchar_t* kVkImplicitLayersSubkey32 = LR"(SOFTWARE\WOW6432Node\Khronos\Vulkan\ImplicitLayers)";
 
-inline std::wstring find_vulkan_layer_manifest() {
+inline std::wstring find_vulkan_layer_manifest(bool x86 = false) {
     wchar_t exe_path[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
     const auto recorder_dir = std::filesystem::path(exe_path).parent_path();
-    auto manifest = recorder_dir / L"vulkan" / L"x64" / L"VkLayer_depth_recorder.json";
-    if (!std::filesystem::exists(manifest)) {
+    auto manifest = recorder_dir / L"vulkan" / (x86 ? L"x86" : L"x64") / L"VkLayer_depth_recorder.json";
+    if (!x86 && !std::filesystem::exists(manifest)) {
         manifest = recorder_dir / L"VkLayer_depth_recorder.json";
     }
     return std::filesystem::exists(manifest) ? manifest.wstring() : L"";
 }
 
 inline bool is_vulkan_implicit_layer_registered() {
-    const std::wstring manifest = find_vulkan_layer_manifest();
+    const std::wstring manifest = find_vulkan_layer_manifest(false);
     if (manifest.empty()) return false;
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kVkImplicitLayersSubkey, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS) {
@@ -32,11 +33,11 @@ inline bool is_vulkan_implicit_layer_registered() {
     return rc == ERROR_SUCCESS && type == REG_DWORD && val == 0;
 }
 
-inline bool set_vulkan_implicit_layer_registered(bool enable) {
+inline bool set_vulkan_implicit_layer_key(const wchar_t* subkey, const std::wstring& manifest, bool enable) {
     HKEY key = nullptr;
     const DWORD disp_open = enable
-        ? RegCreateKeyExW(HKEY_CURRENT_USER, kVkImplicitLayersSubkey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr)
-        : RegOpenKeyExW(HKEY_CURRENT_USER, kVkImplicitLayersSubkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
+        ? RegCreateKeyExW(HKEY_CURRENT_USER, subkey, 0, nullptr, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, nullptr, &key, nullptr)
+        : RegOpenKeyExW(HKEY_CURRENT_USER, subkey, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &key);
     if (disp_open != ERROR_SUCCESS) return !enable;
 
     // Remove any existing VkLayer_depth_recorder.json entries (handles moved portable folders cleanly).
@@ -56,17 +57,23 @@ inline bool set_vulkan_implicit_layer_registered(bool enable) {
     }
 
     bool ok = true;
-    if (enable) {
-        const std::wstring manifest = find_vulkan_layer_manifest();
-        if (manifest.empty()) {
-            ok = false;
-        } else {
-            const DWORD zero = 0;
-            ok = RegSetValueExW(key, manifest.c_str(), 0, REG_DWORD,
-                                reinterpret_cast<const BYTE*>(&zero), sizeof(zero)) == ERROR_SUCCESS;
-        }
+    if (enable && !manifest.empty()) {
+        const DWORD zero = 0;
+        ok = RegSetValueExW(key, manifest.c_str(), 0, REG_DWORD,
+                            reinterpret_cast<const BYTE*>(&zero), sizeof(zero)) == ERROR_SUCCESS;
     }
     RegCloseKey(key);
+    return ok;
+}
+
+inline bool set_vulkan_implicit_layer_registered(bool enable) {
+    const std::wstring manifest64 = find_vulkan_layer_manifest(false);
+    if (enable && manifest64.empty()) return false;
+    bool ok = set_vulkan_implicit_layer_key(kVkImplicitLayersSubkey, manifest64, enable);
+    const std::wstring manifest32 = find_vulkan_layer_manifest(true);
+    if (!manifest32.empty() || !enable) {
+        set_vulkan_implicit_layer_key(kVkImplicitLayersSubkey32, manifest32, enable && !manifest32.empty());
+    }
     return ok;
 }
 

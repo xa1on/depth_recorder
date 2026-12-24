@@ -2,6 +2,7 @@
 #include "settings_ini.h"
 #include "vulkan_layer_reg.h"
 #include "injector.h"
+#include "common/depth_math.h"
 #include "common/frame_extent.h"
 #include <algorithm>
 #include <cmath>
@@ -81,6 +82,8 @@ struct UiContext {
     SwapchainTarget manual_target;
     SwapchainTarget selected_target;
     ULONGLONG attached_at = 0;
+    LONG auto_configured_backend = 0;
+    uint32_t committed_quality = 85;
     bool vulkan_layer_missing = false;
     uint64_t log_version = 0;
 };
@@ -197,47 +200,31 @@ void set_z_controls(HWND hwnd, float zn, float zf) {
 
 void sync_ui_to_config(UiContext* ctx);
 
-void run_auto_config(UiContext* ctx, bool initial_attach) {
+void run_auto_config(UiContext* ctx, bool use_preview = true) {
     auto* cfg = ctx->app->config_view.get();
-    const LONG backend = cfg ? cfg->active_backend : 0;
-    const bool is_gl = (backend == 2);
-    const bool rev_z = !is_gl;
+    if (!cfg) return;
 
-    float zn = is_gl ? 0.5f : 0.1f;
-    float zf = is_gl ? 150.0f : 500.0f;
-
-    if (!initial_attach && cfg) {
-        zn = cfg->z_near;
-        zf = cfg->z_far;
-        std::vector<uint8_t> lumas;
-        {
-            std::lock_guard lock(ctx->app->preview_mutex);
-            if (!ctx->app->preview_bgra.empty()) {
-                const size_t n = ctx->app->preview_bgra.size() / 4;
-                const size_t step = std::max<size_t>(1, n / 2048);
-                lumas.reserve(n / step + 1);
-                for (size_t i = 0; i < n; i += step) {
-                    lumas.push_back(ctx->app->preview_bgra[i * 4 + 2]);
-                }
-            }
-        }
-        if (lumas.size() >= 64) {
-            std::sort(lumas.begin(), lumas.end());
-            const uint8_t p15 = lumas[lumas.size() * 15 / 100];
-            const uint8_t p50 = lumas[lumas.size() / 2];
-            const uint8_t p85 = lumas[lumas.size() * 85 / 100];
-            if (p50 > 215 && p15 > 150) {
-                zf = std::clamp(zf * 0.45f, 15.0f, 10000.0f);
-                zn = std::clamp(zn * 1.5f, 0.01f, 5.0f);
-            } else if (p50 < 40 && p85 < 100) {
-                zf = std::clamp(zf * 2.2f, 15.0f, 10000.0f);
+    std::vector<uint8_t> lumas;
+    if (use_preview) {
+        std::lock_guard lock(ctx->app->preview_mutex);
+        if (!ctx->app->preview_bgra.empty()) {
+            const size_t n = ctx->app->preview_bgra.size() / 4;
+            const size_t step = std::max<size_t>(1, n / 2048);
+            lumas.reserve(n / step + 1);
+            for (size_t i = 0; i < n; i += step) {
+                lumas.push_back(ctx->app->preview_bgra[i * 4 + 2]);
             }
         }
     }
 
-    CheckDlgButton(ctx->hwnd, IDC_CHK_LINEAR, BST_CHECKED);
-    CheckDlgButton(ctx->hwnd, IDC_CHK_REVZ, rev_z ? BST_CHECKED : BST_UNCHECKED);
-    set_z_controls(ctx->hwnd, zn, zf);
+    const bool effective_linearize =
+        (cfg->linearize != 0) && (static_cast<DepthMode>(cfg->depth_mode) != DepthMode::Rgb24Lossless);
+    const auto next = compute_auto_depth_config(
+        cfg->active_backend, effective_linearize, cfg->reversed_z != 0,
+        read_z_near(cfg), read_z_far(cfg), lumas);
+    CheckDlgButton(ctx->hwnd, IDC_CHK_LINEAR, next.linearize ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(ctx->hwnd, IDC_CHK_REVZ, next.reversed_z ? BST_CHECKED : BST_UNCHECKED);
+    set_z_controls(ctx->hwnd, next.z_near, next.z_far);
     sync_ui_to_config(ctx);
 }
 
@@ -246,21 +233,38 @@ void sync_ui_to_config(UiContext* ctx) {
     if (!cfg) return;
 
     const LONG old_mode = cfg->depth_mode;
-    const auto old_fps = ctx->app->recording_fps;
     const auto old_quality = ctx->app->h264_quality.load();
     const LONG old_depth = cfg->depth_enabled;
     const LONG old_linearize = cfg->linearize;
     const LONG old_reversed_z = cfg->reversed_z;
-    const float old_near = cfg->z_near, old_far = cfg->z_far;
-    const std::wstring old_extra = ctx->app->extra_ffmpeg_flags;
+    const float old_near = read_z_near(cfg), old_far = read_z_far(cfg);
 
     wchar_t dir_buf[MAX_PATH]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_OUTDIR), dir_buf, MAX_PATH);
-    if (dir_buf[0]) ctx->app->output_dir = dir_buf;
-
     wchar_t ff_buf[512]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_FFMPEG), ff_buf, 512);
-    ctx->app->extra_ffmpeg_flags = ff_buf;
+
+    const bool drop_dead = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DROP_DEAD) == BST_CHECKED;
+    wchar_t fpsbuf[16]{};
+    GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_RECFPS_COMBO), fpsbuf, 16);
+    uint32_t new_fps = 0;
+    if (fpsbuf[0]) {
+        const uint32_t f = static_cast<uint32_t>(_wtoi(fpsbuf));
+        if (f >= 1 && f <= 240) new_fps = f;
+    }
+
+    uint32_t old_fps = 0;
+    bool extra_changed = false;
+    {
+        std::lock_guard lock(ctx->app->recording.mutex);
+        old_fps = ctx->app->recording_fps;
+        if (dir_buf[0]) ctx->app->output_dir = dir_buf;
+        extra_changed = (ctx->app->extra_ffmpeg_flags != ff_buf);
+        ctx->app->extra_ffmpeg_flags = ff_buf;
+        ctx->app->drop_dead_frames = drop_dead;
+        if (new_fps) ctx->app->recording_fps = new_fps;
+    }
+    if (new_fps) InterlockedExchange(&cfg->target_rec_fps, static_cast<LONG>(new_fps));
 
     const LRESULT mode_idx = SendMessageW(GetDlgItem(ctx->hwnd, IDC_MODE_COMBO), CB_GETCURSEL, 0, 0);
     if (mode_idx >= 0 && mode_idx <= 2) {
@@ -268,7 +272,6 @@ void sync_ui_to_config(UiContext* ctx) {
     }
     const bool depth_en = (IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DEPTH) == BST_CHECKED);
     const bool prev_en = (IsDlgButtonChecked(ctx->hwnd, IDC_CHK_PREVIEW) == BST_CHECKED);
-    ctx->app->drop_dead_frames = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DROP_DEAD) == BST_CHECKED;
     InterlockedExchange(&cfg->depth_enabled, depth_en ? 1 : 0);
     InterlockedExchange(&cfg->linearize, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_LINEAR) == BST_CHECKED ? 1 : 0);
     InterlockedExchange(&cfg->reversed_z, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_REVZ) == BST_CHECKED ? 1 : 0);
@@ -288,30 +291,25 @@ void sync_ui_to_config(UiContext* ctx) {
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_ZNEAR), zbuf, 32);
     if (zbuf[0]) {
         const float zn = static_cast<float>(_wtof(zbuf));
-        if (zn > 0.0f) cfg->z_near = zn;
+        if (zn > 0.0f) write_z_near(cfg, zn);
     }
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_ZFAR), zbuf, 32);
     if (zbuf[0]) {
         const float zf = static_cast<float>(_wtof(zbuf));
-        if (zf > cfg->z_near) cfg->z_far = zf;
+        if (zf > read_z_near(cfg)) write_z_far(cfg, zf);
     }
 
-    wchar_t fpsbuf[16]{};
-    GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_RECFPS_COMBO), fpsbuf, 16);
-    if (fpsbuf[0]) {
-        const uint32_t f = static_cast<uint32_t>(_wtoi(fpsbuf));
-        if (f >= 1 && f <= 240) {
-            ctx->app->recording_fps = f;
-            InterlockedExchange(&cfg->target_rec_fps, static_cast<LONG>(f));
-        }
-    }
-
-    ctx->app->h264_quality = static_cast<uint32_t>(SendMessageW(GetDlgItem(ctx->hwnd, IDC_SLIDER_QUAL), TBM_GETPOS, 0, 0));
-    if (cfg->depth_mode != old_mode || cfg->depth_enabled != old_depth ||
+    const uint32_t slider_quality = static_cast<uint32_t>(SendMessageW(GetDlgItem(ctx->hwnd, IDC_SLIDER_QUAL), TBM_GETPOS, 0, 0));
+    ctx->app->h264_quality = slider_quality;
+    ctx->committed_quality = slider_quality;
+    const bool profile_changed =
+        cfg->depth_mode != old_mode || cfg->depth_enabled != old_depth ||
         cfg->linearize != old_linearize || cfg->reversed_z != old_reversed_z ||
-        cfg->z_near != old_near || cfg->z_far != old_far ||
-        ctx->app->recording_fps != old_fps || ctx->app->h264_quality != old_quality ||
-        ctx->app->extra_ffmpeg_flags != old_extra) {
+        read_z_near(cfg) != old_near || read_z_far(cfg) != old_far ||
+        (new_fps && new_fps != old_fps) ||
+        slider_quality != old_quality ||
+        extra_changed;
+    if (profile_changed) {
         InterlockedIncrement(&cfg->capture_generation);
         std::lock_guard lock(ctx->app->preview_mutex);
         ctx->app->preview_bgra.clear();
@@ -349,6 +347,7 @@ void set_target(UiContext* ctx, LONG pid, LONG window_index = -1) {
     ctx->manual_target = {};
     ctx->selected_target = {};
     ctx->attached_at = pid >= 0 ? GetTickCount64() : 0;
+    ctx->auto_configured_backend = 0;
     ctx->vulkan_layer_missing = false;
     InterlockedExchange(&cfg->target_pid, pid);
     {
@@ -373,12 +372,15 @@ void update_status(UiContext* ctx) {
         message = app.recording.message;
         has_output_folder = !app.recording.folder.empty();
     }
+    if (!is_active(status) && cfg->active_backend != 0 && cfg->active_backend != ctx->auto_configured_backend) {
+        ctx->auto_configured_backend = cfg->active_backend;
+        run_auto_config(ctx, false);
+    }
 
-    LARGE_INTEGER now{}, frequency{};
-    QueryPerformanceCounter(&now);
-    QueryPerformanceFrequency(&frequency);
+    const int64_t now = qpc_now();
+    const int64_t frequency = qpc_frequency();
     const bool valid_pair = cfg->selected_swapchain_index >= 0 && app.ready_generation == cfg->capture_generation &&
-                       now.QuadPart - app.ready_qpc.load() < frequency.QuadPart;
+                       now - app.ready_qpc.load() < frequency;
     const bool ready = valid_pair && app.encoder_ready_generation == cfg->capture_generation;
     std::wstring label;
     switch (status) {
@@ -516,6 +518,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(ctx));
 
             load_settings_ini(*ctx->app, ctx->app->config_view.get());
+            ctx->committed_quality = ctx->app->h264_quality.load();
             SharedConfig* cfg = ctx->app->config_view.get();
 
             NONCLIENTMETRICSW ncm{sizeof(ncm)};
@@ -684,7 +687,19 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wchar_t buf[16]{};
                 swprintf_s(buf, L"%d%%", pos);
                 SetWindowTextW(GetDlgItem(hwnd, IDC_LBL_QUAL), buf);
-                sync_ui_to_config(ctx);
+                if (LOWORD(wp) == TB_ENDTRACK) {
+                    const uint32_t q = static_cast<uint32_t>(pos);
+                    if (q != ctx->committed_quality) {
+                        ctx->committed_quality = q;
+                        ctx->app->h264_quality.store(q);
+                        if (auto* cfg = ctx->app->config_view.get()) {
+                            InterlockedIncrement(&cfg->capture_generation);
+                            std::lock_guard lock(ctx->app->preview_mutex);
+                            ctx->app->preview_bgra.clear();
+                        }
+                        save_settings_ini(*ctx->app, ctx->app->config_view.get());
+                    }
+                }
             }
             return 0;
         }
@@ -789,12 +804,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if (id == IDC_BTN_AUTOCONFIG) {
-                run_auto_config(ctx, false);
+                run_auto_config(ctx);
             } else if ((id == IDC_EDIT_ZNEAR || id == IDC_EDIT_ZFAR) && code == EN_KILLFOCUS) {
                 sync_ui_to_config(ctx);
                 if (auto* cfg = ctx->app->config_view.get()) {
-                    set_z_controls(hwnd, cfg->z_near, cfg->z_far);
+                    set_z_controls(hwnd, read_z_near(cfg), read_z_far(cfg));
                 }
+            } else if ((id == IDC_EDIT_OUTDIR || id == IDC_EDIT_FFMPEG) && code == EN_KILLFOCUS) {
+                sync_ui_to_config(ctx);
+                save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if (id == IDC_RECFPS_COMBO && code == CBN_SELCHANGE) {
                 const LRESULT sel = SendMessageW(GetDlgItem(hwnd, IDC_RECFPS_COMBO), CB_GETCURSEL, 0, 0);
                 if (sel >= 0) {
@@ -805,7 +823,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 sync_ui_to_config(ctx);
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if ((id == IDC_RECFPS_COMBO && code == CBN_KILLFOCUS) ||
-                       id == IDC_MODE_COMBO || id == IDC_CORNER_COMBO ||
+                       ((id == IDC_MODE_COMBO || id == IDC_CORNER_COMBO) && code == CBN_SELCHANGE) ||
                        id == IDC_CHK_DEPTH || id == IDC_CHK_LINEAR ||
                        id == IDC_CHK_REVZ || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD) {
                 sync_ui_to_config(ctx);

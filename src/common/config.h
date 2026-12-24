@@ -1,13 +1,41 @@
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <windows.h>
 
 namespace dr {
+
+inline int64_t qpc_now() {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    return now.QuadPart;
+}
+
+inline int64_t qpc_frequency() {
+    LARGE_INTEGER frequency{};
+    QueryPerformanceFrequency(&frequency);
+    return frequency.QuadPart;
+}
+
+inline std::string wide_to_utf8(std::wstring_view text) {
+    if (text.empty()) return {};
+    const int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                                          nullptr, 0, nullptr, nullptr);
+    if (bytes <= 0) return {};
+    std::string out(static_cast<size_t>(bytes), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
+                            out.data(), bytes, nullptr, nullptr) <= 0) {
+        return {};
+    }
+    return out;
+}
 
 enum class DepthMode : uint32_t {
     Gray8 = 0,
@@ -57,8 +85,8 @@ struct SharedConfig {
     // Linearization (used for Gray8 / ColorPhase)
     volatile LONG linearize = 1;
     volatile LONG reversed_z = 1;
-    float z_near = 0.1f;
-    float z_far = 500.0f;
+    volatile LONG z_near_bits = 0x3DCCCCCD; // 0.1f
+    volatile LONG z_far_bits = 0x43FA0000;  // 500.0f
 
     // In-game FPS overlay
     volatile LONG overlay_enabled = 0;
@@ -93,6 +121,30 @@ struct SharedConfig {
     LogEntry log_entries[kLogRingSize]{};
     volatile LONG log_write_seq = 0;
 };
+
+static_assert(sizeof(LONG) == sizeof(float));
+
+inline float read_z_near(const SharedConfig* cfg) {
+    if (!cfg) return 0.1f;
+    const LONG bits = InterlockedCompareExchange(const_cast<volatile LONG*>(&cfg->z_near_bits), 0, 0);
+    return std::bit_cast<float>(static_cast<uint32_t>(bits));
+}
+
+inline float read_z_far(const SharedConfig* cfg) {
+    if (!cfg) return 500.0f;
+    const LONG bits = InterlockedCompareExchange(const_cast<volatile LONG*>(&cfg->z_far_bits), 0, 0);
+    return std::bit_cast<float>(static_cast<uint32_t>(bits));
+}
+
+inline void write_z_near(SharedConfig* cfg, float v) {
+    if (!cfg) return;
+    InterlockedExchange(&cfg->z_near_bits, static_cast<LONG>(std::bit_cast<uint32_t>(v)));
+}
+
+inline void write_z_far(SharedConfig* cfg, float v) {
+    if (!cfg) return;
+    InterlockedExchange(&cfg->z_far_bits, static_cast<LONG>(std::bit_cast<uint32_t>(v)));
+}
 
 inline void log_push(SharedConfig* cfg, const char* tag, const char* fmt, ...) {
     if (!cfg || !tag || !fmt) return;
@@ -172,6 +224,10 @@ inline bool register_and_is_selected_swapchain(SharedConfig* cfg, uint64_t id, u
     const LONG pid = static_cast<LONG>(GetCurrentProcessId());
     const LONG target = InterlockedCompareExchange(&cfg->target_pid, pid, 0);
     if (target != 0 && target != pid) return false;
+
+    static std::mutex producer_swapchain_mutex;
+    std::lock_guard lock(producer_swapchain_mutex);
+
     LONG count = std::clamp<LONG>(static_cast<LONG>(cfg->swapchain_count), 0, kMaxSwapchains);
     LONG found = -1;
     LONG vacant = -1;

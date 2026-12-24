@@ -120,10 +120,19 @@ target_include_directories(depth_hook PRIVATE
     "${GENERATED_SHADER_DIR}"
     "${minhook_SOURCE_DIR}/include"
 )
-target_link_libraries(depth_hook PRIVATE minhook d3d11 d3d12 dxgi opengl32)
+target_link_libraries(depth_hook PRIVATE minhook d3d11 d3d12 dxgi opengl32 delayimp)
+if(MSVC)
+    target_link_options(depth_hook PRIVATE
+        /DELAYLOAD:d3d11.dll
+        /DELAYLOAD:d3d12.dll
+        /DELAYLOAD:dxgi.dll
+        /DELAYLOAD:opengl32.dll
+    )
+endif()
 if(CMAKE_SIZEOF_VOID_P EQUAL 4)
     set_target_properties(depth_hook PROPERTIES OUTPUT_NAME "depth_hook32")
     add_executable(inject32 src/recorder/inject32_main.cpp)
+    target_link_libraries(inject32 PRIVATE psapi)
 endif()
 
 # 2. Portable Win32 + CLI recorder & launcher
@@ -171,9 +180,9 @@ endif()
 # 4. Vulkan capture layer for the matching process architecture
 add_library(VkLayer_depth_recorder SHARED
     src/hook/vk_layer.cpp
+    src/hook/VkLayer_depth_recorder.def
 )
 add_dependencies(VkLayer_depth_recorder compile_shaders)
-set_target_properties(VkLayer_depth_recorder PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_include_directories(VkLayer_depth_recorder PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
     "${GENERATED_SHADER_DIR}"

@@ -1,4 +1,5 @@
 #include "dx12_hook.h"
+#include "dx11_hook.h"
 #include "slot_ring.h"
 #include "fps_overlay_font.h"
 
@@ -38,7 +39,6 @@ struct DsvEntry {
 
 // Original function pointers
 using PFN_ExecuteCommandLists = void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*);
-using PFN_CreateDescriptorHeap = HRESULT(STDMETHODCALLTYPE*)(ID3D12Device*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
 using PFN_CreateDepthStencilView = void(STDMETHODCALLTYPE*)(ID3D12Device*, ID3D12Resource*, const D3D12_DEPTH_STENCIL_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
 using PFN_CopyDescriptors = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, const UINT*, D3D12_DESCRIPTOR_HEAP_TYPE);
 using PFN_CopyDescriptorsSimple = void(STDMETHODCALLTYPE*)(ID3D12Device*, UINT, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE);
@@ -48,7 +48,6 @@ using PFN_ClearDepthStencilView = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommand
 using PFN_ResourceBarrier = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
 
 PFN_ExecuteCommandLists oExecuteCommandLists = nullptr;
-PFN_CreateDescriptorHeap oCreateDescriptorHeap = nullptr;
 PFN_CreateDepthStencilView oCreateDepthStencilView = nullptr;
 PFN_CopyDescriptors oCopyDescriptors = nullptr;
 PFN_CopyDescriptorsSimple oCopyDescriptorsSimple = nullptr;
@@ -65,8 +64,12 @@ struct PendingBarrier {
     bool is_depth_write = false;
 };
 
+// Lock order: g_mutex -> g_track_mutex (never reverse).
+// All tracking maps below and g_dx12.heuristic are guarded exclusively by g_track_mutex.
 std::recursive_mutex g_mutex;
 std::mutex g_track_mutex;
+std::atomic<uint32_t> g_atomic_width{0};
+std::atomic<uint32_t> g_atomic_height{0};
 std::unordered_map<SIZE_T, DsvEntry> g_dsv_map;
 std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_res_state;
 std::unordered_map<uintptr_t, ComPtr<ID3D12Resource>> g_known_depth_res;
@@ -83,8 +86,8 @@ struct Dx12State {
     uint64_t frame_idx = 0;
     int64_t qpc_freq = 0;
     int64_t last_qpc = 0;
-    LONG last_cycle_seq = 0;
-    uint32_t selected_depth_idx = 0;
+    double smoothed_fps = 0.0;
+    DepthSelection depth_sel;
 
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> cmd_queue;
@@ -124,65 +127,31 @@ struct Dx12State {
     uint32_t depth_readback_bpp[kStagingSlots]{};
     uint32_t depth_row_pitch[kStagingSlots]{};
     CaptureSlotTracker<kStagingSlots> slots;
-    LONG last_capture_generation = -1;
-    int64_t last_preview_qpc = 0;
-    int64_t last_cap_qpc = 0;
+    CaptureCadence cadence;
 
-    // FPS overlay graphics pipeline
+    // FPS overlay graphics pipeline (per-slot font resources so uploads never stall on other in-flight slots)
     ComPtr<ID3D12RootSignature> gfx_root_sig;
     ComPtr<ID3D12PipelineState> gfx_pso;
     DXGI_FORMAT gfx_pso_format = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D12DescriptorHeap> gfx_srv_heap; // 1 descriptor: t0 (font)
+    ComPtr<ID3D12DescriptorHeap> gfx_srv_heap; // kStagingSlots descriptors: one t0 (font) per slot
     ComPtr<ID3D12DescriptorHeap> rtv_heap;     // 1 descriptor: backbuffer RTV
-    ComPtr<ID3D12Resource> font_tex;
-    ComPtr<ID3D12Resource> font_upload_buf;
-    uint32_t font_w = 0, font_h = 0;
-    uint32_t font_row_pitch = 0;
+    ComPtr<ID3D12Resource> font_tex[kStagingSlots];
+    ComPtr<ID3D12Resource> font_upload_buf[kStagingSlots];
+    uint32_t font_w[kStagingSlots]{};
+    uint32_t font_h[kStagingSlots]{};
+    uint32_t font_row_pitch[kStagingSlots]{};
+    uint64_t font_ver[kStagingSlots]{};
+    uint64_t overlay_ver = 0;
     OverlayBitmapCache overlay_cache;
 
+    // Deferred release queue per slot (freed once slot_fence_val[s] completes on the GPU).
+    std::vector<ComPtr<ID3D12Resource>> retired[kStagingSlots];
+    uint32_t last_submitted_slot = 0;
+
     DepthHeuristic heuristic;
-    std::vector<uint8_t> color_pack_buf;
-    std::vector<uint8_t> depth_pack_buf;
 };
 
 Dx12State g_dx12;
-
-DXGI_FORMAT to_typeless_depth(DXGI_FORMAT fmt) {
-    switch (fmt) {
-        case DXGI_FORMAT_D24_UNORM_S8_UINT: return DXGI_FORMAT_R24G8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT: return DXGI_FORMAT_R32_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: return DXGI_FORMAT_R32G8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM: return DXGI_FORMAT_R16_TYPELESS;
-        default: return fmt;
-    }
-}
-
-DXGI_FORMAT to_srv_depth_format(DXGI_FORMAT fmt) {
-    switch (fmt) {
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-            return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_R32_TYPELESS:
-            return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-            return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-        case DXGI_FORMAT_D16_UNORM:
-        case DXGI_FORMAT_R16_TYPELESS:
-            return DXGI_FORMAT_R16_UNORM;
-        default:
-            return DXGI_FORMAT_UNKNOWN;
-    }
-}
-
-DXGI_FORMAT strip_srgb(DXGI_FORMAT fmt) {
-    switch (fmt) {
-        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
-        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
-        default: return fmt;
-    }
-}
 
 void wait_fence_value(uint64_t val) {
     if (!g_dx12.fence || !g_dx12.fence_event || val == 0) return;
@@ -213,12 +182,15 @@ void release_size_dependent() {
         g_dx12.srv_copy_h[i] = 0;
         g_dx12.srv_copy_samples[i] = 0;
         g_dx12.srv_copy_fmt[i] = DXGI_FORMAT_UNKNOWN;
+        g_dx12.retired[i].clear();
     }
     g_dx12.out_gray_tex.Reset();
     g_dx12.out_rgba_tex.Reset();
     g_dx12.clear_snap_tex.Reset();
     g_dx12.width = 0;
     g_dx12.height = 0;
+    g_atomic_width.store(0, std::memory_order_release);
+    g_atomic_height.store(0, std::memory_order_release);
     g_dx12.bb_format = DXGI_FORMAT_UNKNOWN;
 }
 
@@ -381,9 +353,7 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
 
     if (!g_dx12.device) {
         if (FAILED(swap->GetDevice(IID_PPV_ARGS(&g_dx12.device)))) return false;
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq);
-        g_dx12.qpc_freq = freq.QuadPart;
+        g_dx12.qpc_freq = qpc_frequency();
         g_dx12.srv_uav_inc = g_dx12.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         for (uint32_t i = 0; i < kStagingSlots; ++i) {
@@ -401,10 +371,11 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(g_dx12.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dx12.cs_heap)))) return false;
 
-        hd.NumDescriptors = 1;
+        hd.NumDescriptors = kStagingSlots;
         if (FAILED(g_dx12.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dx12.gfx_srv_heap)))) return false;
 
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        hd.NumDescriptors = 1;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         if (FAILED(g_dx12.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dx12.rtv_heap)))) return false;
 
@@ -420,6 +391,8 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
         release_size_dependent();
         g_dx12.width = w;
         g_dx12.height = h;
+        g_atomic_width.store(w, std::memory_order_release);
+        g_atomic_height.store(h, std::memory_order_release);
         g_dx12.bb_format = bb_fmt;
 
         g_dx12.out_gray_tex = create_default_tex(g_dx12.device.Get(), w, h, DXGI_FORMAT_R8_UNORM,
@@ -483,28 +456,26 @@ void ensure_depth_readback(uint32_t slot, uint32_t bpp) {
     g_dx12.depth_row_pitch[slot] = fp.Footprint.RowPitch;
 }
 
-bool copy_readback_tight_to(ID3D12Resource* buf, uint32_t w, uint32_t h, uint32_t bpp, uint32_t row_pitch, uint8_t* dst) {
+bool copy_readback_tight_to(ID3D12Resource* buf, uint32_t w, uint32_t h, uint32_t bpp, uint32_t row_pitch,
+                            uint8_t* dst, bool unpack_hdr = false) {
     void* mapped = nullptr;
     if (FAILED(buf->Map(0, nullptr, &mapped)) || !mapped) return false;
     const uint32_t row_bytes = w * bpp;
     const size_t total = static_cast<size_t>(row_bytes) * h;
-    if (row_pitch == row_bytes) {
+    if (!unpack_hdr && row_pitch == row_bytes) {
         std::memcpy(dst, mapped, total);
     } else {
         const auto* src = static_cast<const uint8_t*>(mapped);
         for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                        src + static_cast<size_t>(y) * row_pitch, row_bytes);
+            if (unpack_hdr) unpack_r10g10b10a2_to_bgra(src + static_cast<size_t>(y) * row_pitch,
+                                                      dst + static_cast<size_t>(y) * row_bytes, w, false);
+            else std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
+                             src + static_cast<size_t>(y) * row_pitch, row_bytes);
         }
     }
     D3D12_RANGE empty{0, 0};
     buf->Unmap(0, &empty);
     return true;
-}
-
-bool copy_readback_tight(ID3D12Resource* buf, uint32_t w, uint32_t h, uint32_t bpp, uint32_t row_pitch, std::vector<uint8_t>& dst) {
-    dst.resize(static_cast<size_t>(w) * h * bpp);
-    return copy_readback_tight_to(buf, w, h, bpp, row_pitch, dst.data());
 }
 
 void copy_tex_to_readback(ID3D12GraphicsCommandList* cl, ID3D12Resource* src_tex, ID3D12Resource* dst_buf,
@@ -537,7 +508,7 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
         ranked = g_dx12.heuristic.ranked_candidates();
     }
     DepthCandidate cand{};
-    const bool has_cand = select_depth_candidate(ranked, cfg, g_dx12.selected_depth_idx, cand);
+    const bool has_cand = select_depth_candidate(ranked, cfg, g_dx12.depth_sel, cand);
 
     if (want_depth && has_cand && g_dx12.cs_pso) {
         ComPtr<ID3D12Resource> src_tex_ref;
@@ -685,75 +656,88 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
                              captured_depth, depth_bpp, g_dx12.bb_format == DXGI_FORMAT_R8G8B8A8_UNORM);
 }
 
-void record_overlay_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuf, double fps, double rec_fps,
-                             bool recording, RecordingActivity activity, int64_t now_qpc, int64_t qpc_freq,
-                             OverlayCorner corner) {
+void record_overlay_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuf, uint32_t write_slot,
+                             double fps, double rec_fps, bool recording, RecordingActivity activity,
+                             int64_t now_qpc, int64_t qpc_freq, OverlayCorner corner) {
     if (!g_dx12.gfx_pso) return;
 
-    const bool text_changed = g_dx12.overlay_cache.update(fps, rec_fps, recording, activity, now_qpc, qpc_freq);
+    if (g_dx12.overlay_cache.update(fps, rec_fps, recording, activity, now_qpc, qpc_freq)) {
+        ++g_dx12.overlay_ver;
+    }
     const uint32_t bw = g_dx12.overlay_cache.bw;
     const uint32_t bh = g_dx12.overlay_cache.bh;
+    if (bw == 0 || bh == 0) return;
 
-    const bool recreated = (!g_dx12.font_tex || g_dx12.font_w != bw || g_dx12.font_h != bh);
+    auto& f_tex = g_dx12.font_tex[write_slot];
+    auto& f_up = g_dx12.font_upload_buf[write_slot];
+    auto& f_w = g_dx12.font_w[write_slot];
+    auto& f_h = g_dx12.font_h[write_slot];
+    auto& f_pitch = g_dx12.font_row_pitch[write_slot];
+    auto& f_ver = g_dx12.font_ver[write_slot];
+
+    const auto srv_cpu_base = g_dx12.gfx_srv_heap->GetCPUDescriptorHandleForHeapStart();
+    const D3D12_CPU_DESCRIPTOR_HANDLE slot_srv_cpu{srv_cpu_base.ptr + write_slot * g_dx12.srv_uav_inc};
+
+    const bool recreated = (!f_tex || f_w != bw || f_h != bh);
     if (recreated) {
-        g_dx12.font_tex = create_default_tex(g_dx12.device.Get(), bw, bh, DXGI_FORMAT_R8G8B8A8_UNORM,
-                                             D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        if (!g_dx12.font_tex) return;
+        f_tex = create_default_tex(g_dx12.device.Get(), bw, bh, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        if (!f_tex) return;
 
-        D3D12_RESOURCE_DESC fd = g_dx12.font_tex->GetDesc();
+        D3D12_RESOURCE_DESC fd = f_tex->GetDesc();
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT64 total_bytes = 0;
         g_dx12.device->GetCopyableFootprints(&fd, 0, 1, 0, &fp, nullptr, nullptr, &total_bytes);
-        g_dx12.font_row_pitch = fp.Footprint.RowPitch;
-        g_dx12.font_upload_buf = create_buffer(g_dx12.device.Get(), total_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        if (!g_dx12.font_upload_buf) return;
+        f_pitch = fp.Footprint.RowPitch;
+        f_up = create_buffer(g_dx12.device.Get(), total_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        if (!f_up) { f_tex.Reset(); return; }
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvd{};
         srvd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         srvd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvd.Texture2D.MipLevels = 1;
-        g_dx12.device->CreateShaderResourceView(g_dx12.font_tex.Get(), &srvd,
-                                                g_dx12.gfx_srv_heap->GetCPUDescriptorHandleForHeapStart());
-        g_dx12.font_w = bw;
-        g_dx12.font_h = bh;
+        g_dx12.device->CreateShaderResourceView(f_tex.Get(), &srvd, slot_srv_cpu);
+        f_w = bw;
+        f_h = bh;
     }
 
-    if (text_changed || recreated) {
+    if (recreated || f_ver != g_dx12.overlay_ver) {
         void* mapped = nullptr;
         D3D12_RANGE empty{0, 0};
-        if (SUCCEEDED(g_dx12.font_upload_buf->Map(0, &empty, &mapped)) && mapped) {
+        if (SUCCEEDED(f_up->Map(0, &empty, &mapped)) && mapped) {
             auto* dst = static_cast<uint8_t*>(mapped);
             for (uint32_t y = 0; y < bh; ++y) {
-                std::memcpy(dst + static_cast<size_t>(y) * g_dx12.font_row_pitch,
+                std::memcpy(dst + static_cast<size_t>(y) * f_pitch,
                             g_dx12.overlay_cache.rgba.data() + static_cast<size_t>(y) * bw * 4, bw * 4);
             }
-            g_dx12.font_upload_buf->Unmap(0, nullptr);
+            f_up->Unmap(0, nullptr);
         }
 
-        D3D12_RESOURCE_BARRIER b_font = make_transition(g_dx12.font_tex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_RESOURCE_BARRIER b_font = make_transition(f_tex.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
         cl->ResourceBarrier(1, &b_font);
 
         D3D12_TEXTURE_COPY_LOCATION src_loc{};
-        src_loc.pResource = g_dx12.font_upload_buf.Get();
+        src_loc.pResource = f_up.Get();
         src_loc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         src_loc.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         src_loc.PlacedFootprint.Footprint.Width = bw;
         src_loc.PlacedFootprint.Footprint.Height = bh;
         src_loc.PlacedFootprint.Footprint.Depth = 1;
-        src_loc.PlacedFootprint.Footprint.RowPitch = g_dx12.font_row_pitch;
+        src_loc.PlacedFootprint.Footprint.RowPitch = f_pitch;
 
         D3D12_TEXTURE_COPY_LOCATION dst_loc{};
-        dst_loc.pResource = g_dx12.font_tex.Get();
+        dst_loc.pResource = f_tex.Get();
         dst_loc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         cl->CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, nullptr);
 
-        b_font = make_transition(g_dx12.font_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        b_font = make_transition(f_tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         cl->ResourceBarrier(1, &b_font);
+        f_ver = g_dx12.overlay_ver;
     }
 
     float ndc_rect[4]{};
-    compute_overlay_ndc_rect(bw, bh, g_dx12.width, g_dx12.height, corner, ndc_rect);
+    compute_overlay_ndc_rect(f_w, f_h, g_dx12.width, g_dx12.height, corner, ndc_rect);
 
     D3D12_RENDER_TARGET_VIEW_DESC rtvd{};
     rtvd.Format = g_dx12.bb_format;
@@ -770,12 +754,13 @@ void record_overlay_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
     cl->RSSetScissorRects(1, &scissor);
     cl->OMSetRenderTargets(1, &rtv_h, FALSE, nullptr);
 
+    const auto srv_gpu_base = g_dx12.gfx_srv_heap->GetGPUDescriptorHandleForHeapStart();
     ID3D12DescriptorHeap* heaps[] = {g_dx12.gfx_srv_heap.Get()};
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootSignature(g_dx12.gfx_root_sig.Get());
     cl->SetPipelineState(g_dx12.gfx_pso.Get());
     cl->SetGraphicsRoot32BitConstants(0, 4, ndc_rect, 0);
-    cl->SetGraphicsRootDescriptorTable(1, g_dx12.gfx_srv_heap->GetGPUDescriptorHandleForHeapStart());
+    cl->SetGraphicsRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{srv_gpu_base.ptr + write_slot * g_dx12.srv_uav_inc});
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl->DrawInstanced(6, 1, 0, 0);
 
@@ -790,24 +775,15 @@ bool flush_readback_slot(uint32_t read_slot, SharedConfig* cfg) {
 
     const bool has_color = meta.has_color && g_dx12.color_readback[read_slot];
     const bool has_depth = meta.has_depth && g_dx12.depth_readback[read_slot];
-    if (has_color && g_dx12.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+    const bool unpack_hdr = (g_dx12.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM);
+    if (has_color && unpack_hdr) {
         meta.color_is_rgba = false;
     }
     return g_dx12.slots.try_publish_slot(
         read_slot, g_ipc_ring, cfg, g_dx12.frame_idx, g_dx12.qpc_freq, g_dx12.width, g_dx12.height,
         [&](uint8_t* dst) -> bool {
-            if (!has_color) return false;
-            if (g_dx12.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM) {
-                if (!copy_readback_tight(g_dx12.color_readback[read_slot].Get(), g_dx12.width, g_dx12.height, 4,
-                                         g_dx12.color_row_pitch, g_dx12.color_pack_buf)) {
-                    return false;
-                }
-                unpack_r10g10b10a2_to_bgra(g_dx12.color_pack_buf.data(), dst,
-                                            static_cast<size_t>(g_dx12.width) * g_dx12.height, false);
-                return true;
-            }
-            return copy_readback_tight_to(g_dx12.color_readback[read_slot].Get(), g_dx12.width, g_dx12.height, 4,
-                                          g_dx12.color_row_pitch, dst);
+            return has_color && copy_readback_tight_to(g_dx12.color_readback[read_slot].Get(), g_dx12.width, g_dx12.height, 4,
+                                                       g_dx12.color_row_pitch, dst, unpack_hdr);
         },
         [&](uint8_t* dst) -> bool {
             return has_depth && copy_readback_tight_to(g_dx12.depth_readback[read_slot].Get(), g_dx12.width, g_dx12.height,
@@ -817,7 +793,8 @@ bool flush_readback_slot(uint32_t read_slot, SharedConfig* cfg) {
 }
 
 void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num, ID3D12CommandList* const* lists) {
-    if (queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    DetourScope detour;
+    if (!unload_requested().load(std::memory_order_acquire) && queue && queue->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         {
             std::lock_guard lock(g_mutex);
             if (!g_dx12.cmd_queue) {
@@ -829,7 +806,9 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num
                 }
             }
         }
-        if (lists && num > 0 && g_dx12.width > 0) {
+        const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
+        const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
+        if (lists && num > 0 && sw > 0) {
             std::lock_guard tlock(g_track_mutex);
             for (UINT i = 0; i < num; ++i) {
                 auto it = g_cmdlist_barriers.find(lists[i]);
@@ -839,7 +818,7 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num
                         if (pb.is_depth_write) {
                             const uintptr_t key = reinterpret_cast<uintptr_t>(pb.res);
                             g_known_depth_res[key] = pb.res;
-                            g_dx12.heuristic.record_draw(key, pb.width, pb.height, g_dx12.width, g_dx12.height);
+                            g_dx12.heuristic.record_draw(key, pb.width, pb.height, sw, sh);
                         }
                     }
                     it->second.clear();
@@ -850,16 +829,13 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num
     oExecuteCommandLists(queue, num, lists);
 }
 
-HRESULT STDMETHODCALLTYPE hkCreateDescriptorHeap(ID3D12Device* dev, const D3D12_DESCRIPTOR_HEAP_DESC* desc, REFIID riid, void** out) {
-    return oCreateDescriptorHeap(dev, desc, riid, out);
-}
-
 void STDMETHODCALLTYPE hkCreateDepthStencilView(ID3D12Device* dev, ID3D12Resource* res,
                                                 const D3D12_DEPTH_STENCIL_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+    DetourScope detour;
     oCreateDepthStencilView(dev, res, desc, dest);
-    if (res && dest.ptr) {
+    if (!unload_requested().load(std::memory_order_acquire) && res && dest.ptr) {
         DXGI_FORMAT fmt = (desc && desc->Format != DXGI_FORMAT_UNKNOWN) ? desc->Format : res->GetDesc().Format;
-        std::lock_guard lock(g_mutex);
+        std::lock_guard tlock(g_track_mutex);
         g_dsv_map[dest.ptr] = {res, fmt};
         g_known_depth_res[reinterpret_cast<uintptr_t>(res)] = res;
     }
@@ -868,11 +844,12 @@ void STDMETHODCALLTYPE hkCreateDepthStencilView(ID3D12Device* dev, ID3D12Resourc
 void STDMETHODCALLTYPE hkCopyDescriptors(ID3D12Device* dev, UINT num_dst_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* dst_starts,
                                          const UINT* dst_sizes, UINT num_src_ranges, const D3D12_CPU_DESCRIPTOR_HANDLE* src_starts,
                                          const UINT* src_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    DetourScope detour;
     oCopyDescriptors(dev, num_dst_ranges, dst_starts, dst_sizes, num_src_ranges, src_starts, src_sizes, type);
-    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || !dst_starts || !src_starts) return;
+    if (unload_requested().load(std::memory_order_acquire) || type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV || !dst_starts || !src_starts) return;
 
     const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-    std::lock_guard lock(g_mutex);
+    std::lock_guard tlock(g_track_mutex);
     UINT di = 0, d_off = 0, si = 0, s_off = 0;
     while (di < num_dst_ranges && si < num_src_ranges) {
         const UINT d_len = dst_sizes ? dst_sizes[di] : 1;
@@ -891,10 +868,11 @@ void STDMETHODCALLTYPE hkCopyDescriptors(ID3D12Device* dev, UINT num_dst_ranges,
 
 void STDMETHODCALLTYPE hkCopyDescriptorsSimple(ID3D12Device* dev, UINT num, D3D12_CPU_DESCRIPTOR_HANDLE dst,
                                                D3D12_CPU_DESCRIPTOR_HANDLE src, D3D12_DESCRIPTOR_HEAP_TYPE type) {
+    DetourScope detour;
     oCopyDescriptorsSimple(dev, num, dst, src, type);
-    if (type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return;
+    if (unload_requested().load(std::memory_order_acquire) || type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return;
     const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-    std::lock_guard lock(g_mutex);
+    std::lock_guard tlock(g_track_mutex);
     for (UINT i = 0; i < num; ++i) {
         const SIZE_T s_ptr = src.ptr + static_cast<SIZE_T>(i) * inc;
         const SIZE_T d_ptr = dst.ptr + static_cast<SIZE_T>(i) * inc;
@@ -905,7 +883,9 @@ void STDMETHODCALLTYPE hkCopyDescriptorsSimple(ID3D12Device* dev, UINT num, D3D1
 }
 
 void STDMETHODCALLTYPE hkResourceBarrier(ID3D12GraphicsCommandList* cmd, UINT num_barriers, const D3D12_RESOURCE_BARRIER* barriers) {
-    if (barriers && num_barriers > 0 && g_dx12.width > 0 && cmd && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    DetourScope detour;
+    if (!unload_requested().load(std::memory_order_acquire) && barriers && num_barriers > 0 &&
+        g_atomic_width.load(std::memory_order_acquire) > 0 && cmd && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         std::lock_guard lock(g_track_mutex);
         auto& vec = g_cmdlist_barriers[cmd];
         for (UINT i = 0; i < num_barriers; ++i) {
@@ -927,7 +907,9 @@ void STDMETHODCALLTYPE hkResourceBarrier(ID3D12GraphicsCommandList* cmd, UINT nu
 }
 
 void STDMETHODCALLTYPE hkRSSetViewports(ID3D12GraphicsCommandList* cmd, UINT count, const D3D12_VIEWPORT* viewports) {
-    if (cmd && g_dx12.width > 0 && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+    DetourScope detour;
+    if (!unload_requested().load(std::memory_order_acquire) && cmd &&
+        g_atomic_width.load(std::memory_order_acquire) > 0 && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         std::lock_guard lock(g_track_mutex);
         const DepthRegion region = (count >= 1 && viewports)
             ? DepthRegion{viewports[0].TopLeftX, viewports[0].TopLeftY, viewports[0].Width, viewports[0].Height}
@@ -944,20 +926,25 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D12GraphicsCommandList* cmd, UINT cou
 void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D12GraphicsCommandList* cmd, UINT num_rtvs,
                                           const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single_handle,
                                           const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
-    if (dsv && dsv->ptr && g_dx12.width > 0) {
-        std::lock_guard lock(g_track_mutex);
-        auto it = g_dsv_map.find(dsv->ptr);
-        if (it != g_dsv_map.end() && it->second.resource) {
-            const auto rd = it->second.resource->GetDesc();
-            const uintptr_t key = reinterpret_cast<uintptr_t>(it->second.resource.Get());
-            g_cmdlist_bound_depth[cmd] = key;
-            g_dx12.heuristic.record_draw(key, static_cast<uint32_t>(rd.Width), rd.Height, g_dx12.width, g_dx12.height);
-            auto it_vp = g_cmdlist_viewports.find(cmd);
-            if (it_vp != g_cmdlist_viewports.end()) g_dx12.heuristic.set_region(key, it_vp->second);
+    DetourScope detour;
+    if (!unload_requested().load(std::memory_order_acquire)) {
+        const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
+        const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
+        if (dsv && dsv->ptr && sw > 0) {
+            std::lock_guard lock(g_track_mutex);
+            auto it = g_dsv_map.find(dsv->ptr);
+            if (it != g_dsv_map.end() && it->second.resource) {
+                const auto rd = it->second.resource->GetDesc();
+                const uintptr_t key = reinterpret_cast<uintptr_t>(it->second.resource.Get());
+                g_cmdlist_bound_depth[cmd] = key;
+                g_dx12.heuristic.record_draw(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
+                auto it_vp = g_cmdlist_viewports.find(cmd);
+                if (it_vp != g_cmdlist_viewports.end()) g_dx12.heuristic.set_region(key, it_vp->second);
+            }
+        } else if (cmd) {
+            std::lock_guard lock(g_track_mutex);
+            g_cmdlist_bound_depth.erase(cmd);
         }
-    } else if (cmd) {
-        std::lock_guard lock(g_track_mutex);
-        g_cmdlist_bound_depth.erase(cmd);
     }
     oOMSetRenderTargets(cmd, num_rtvs, rtvs, single_handle, dsv);
 }
@@ -965,37 +952,61 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D12GraphicsCommandList* cmd, UINT
 void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D3D12_CPU_DESCRIPTOR_HANDLE dsv,
                                                D3D12_CLEAR_FLAGS flags, FLOAT depth, UINT8 stencil,
                                                UINT num_rects, const D3D12_RECT* rects) {
-    if ((flags & D3D12_CLEAR_FLAG_DEPTH) && dsv.ptr && g_dx12.width > 0) {
+    DetourScope detour;
+    const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
+    const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
+    if (!unload_requested().load(std::memory_order_acquire) && (flags & D3D12_CLEAR_FLAG_DEPTH) && dsv.ptr && sw > 0) {
         std::lock_guard lock(g_mutex);
-        auto it = g_dsv_map.find(dsv.ptr);
-        if (it != g_dsv_map.end() && it->second.resource) {
-            ID3D12Resource* res = it->second.resource.Get();
+        ComPtr<ID3D12Resource> res_ref;
+        std::vector<DepthCandidate> ranked;
+        {
+            std::lock_guard tlock(g_track_mutex);
+            auto it = g_dsv_map.find(dsv.ptr);
+            if (it != g_dsv_map.end() && it->second.resource) {
+                res_ref = it->second.resource;
+                ranked = g_dx12.heuristic.ranked_candidates();
+                const auto rd = res_ref->GetDesc();
+                g_dx12.heuristic.record_clear(reinterpret_cast<uintptr_t>(res_ref.Get()),
+                                              static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
+            }
+        }
+        if (res_ref && g_dx12.device && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            g_config_view.get() && g_config_view.get()->depth_enabled) {
+            ID3D12Resource* res = res_ref.Get();
             const auto rd = res->GetDesc();
             const uintptr_t key = reinterpret_cast<uintptr_t>(res);
-            std::vector<DepthCandidate> ranked;
-            {
-                std::lock_guard tlock(g_track_mutex);
-                ranked = g_dx12.heuristic.ranked_candidates();
+            const uint64_t target_key = active_depth_key_for_clear(ranked, g_dx12.depth_sel);
+            bool has_enough_draws = false;
+            for (const auto& c : ranked) {
+                if (c.key == target_key) { has_enough_draws = (c.draw_calls >= 5); break; }
             }
-            if (!ranked.empty() && ranked[0].key == key && ranked[0].draw_calls >= 5 &&
-                g_dx12.device && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            if (target_key == key && has_enough_draws) {
+                const DXGI_FORMAT typeless = to_typeless_depth(rd.Format);
+                if (g_dx12.clear_snap_tex) {
+                    const auto snap = g_dx12.clear_snap_tex->GetDesc();
+                    if (snap.Width != rd.Width || snap.Height != rd.Height || snap.Format != typeless ||
+                        snap.SampleDesc.Count != rd.SampleDesc.Count) {
+                        // Retire safely until the most recently submitted slot's fence completes.
+                        g_dx12.retired[g_dx12.last_submitted_slot].push_back(std::move(g_dx12.clear_snap_tex));
+                        g_dx12.clear_snap_valid_this_frame = false;
+                    }
+                }
                 if (!g_dx12.clear_snap_tex) {
                     g_dx12.clear_snap_tex = create_default_tex(
                         g_dx12.device.Get(), static_cast<uint32_t>(rd.Width), rd.Height,
-                        to_typeless_depth(rd.Format), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                        typeless, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
                         rd.SampleDesc.Count);
                 }
                 if (g_dx12.clear_snap_tex) {
                     D3D12_RESOURCE_BARRIER b1 = make_transition(res, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    cmd->ResourceBarrier(1, &b1);
+                    oResourceBarrier(cmd, 1, &b1);
                     cmd->CopyResource(g_dx12.clear_snap_tex.Get(), res);
                     D3D12_RESOURCE_BARRIER b2 = make_transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                    cmd->ResourceBarrier(1, &b2);
+                    oResourceBarrier(cmd, 1, &b2);
                     g_dx12.clear_snap_key = key;
                     g_dx12.clear_snap_valid_this_frame = true;
                 }
             }
-            g_dx12.heuristic.record_clear(key, static_cast<uint32_t>(rd.Width), rd.Height, g_dx12.width, g_dx12.height);
         }
     }
     oClearDepthStencilView(cmd, dsv, flags, depth, stencil, num_rects, rects);
@@ -1004,13 +1015,15 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
 } // namespace
 
 void dx12_on_present(IDXGISwapChain* swap) {
+    if (unload_requested().load(std::memory_order_acquire)) return;
     std::lock_guard lock(g_mutex);
-    if (!g_config_view.get()) g_config_view.open_or_create(false);
-    const LONG generation = g_config_view.get() ? g_config_view.get()->capture_generation : -1;
+    ensure_ipc_connected(g_config_view, g_ipc_ring);
+    SharedConfig* cfg = g_config_view.get();
+    const LONG generation = cfg ? cfg->capture_generation : -1;
     DXGI_SWAP_CHAIN_DESC scd{};
     const bool desc_ok = SUCCEEDED(swap->GetDesc(&scd));
-    if (g_config_view.get() && (!desc_ok ||
-        !register_and_is_selected_swapchain(g_config_view.get(), reinterpret_cast<uint64_t>(swap),
+    if (cfg && (!desc_ok ||
+        !register_and_is_selected_swapchain(cfg, reinterpret_cast<uint64_t>(swap),
                                             scd.BufferDesc.Width, scd.BufferDesc.Height, scd.OutputWindow))) {
         return;
     }
@@ -1022,25 +1035,11 @@ void dx12_on_present(IDXGISwapChain* swap) {
     g_dx12.owner = swap;
     if (FAILED(g_dx12.device->GetDeviceRemovedReason())) return;
 
-    ensure_ipc_connected(g_config_view, g_ipc_ring);
-    SharedConfig* cfg = g_config_view.get();
     int64_t now_qpc = 0;
     const double fps = tick_fps_and_telemetry(cfg, 4, g_dx12.last_qpc, g_dx12.qpc_freq,
-                                              g_dx12.last_cycle_seq, g_dx12.selected_depth_idx, now_qpc);
+                                              g_dx12.smoothed_fps, g_dx12.depth_sel, now_qpc);
 
     const bool ipc_active = (cfg && (cfg->recording != 0 || cfg->preview_enabled != 0) && g_ipc_ring.event_handle() != nullptr);
-    if (cfg && g_dx12.last_capture_generation != cfg->capture_generation) {
-        g_dx12.last_capture_generation = cfg->capture_generation;
-        g_dx12.last_cap_qpc = 0;
-    }
-    const bool is_recording = (ipc_active && cfg->recording != 0 &&
-                               should_capture_recording_now(now_qpc, g_dx12.qpc_freq,
-                                                            static_cast<uint32_t>(cfg->target_rec_fps), g_dx12.last_cap_qpc));
-    const bool is_preview = (ipc_active && cfg->recording == 0 && cfg->preview_enabled != 0 &&
-                             should_capture_preview_now(now_qpc, g_dx12.qpc_freq, g_dx12.last_preview_qpc));
-    const bool capture_now = is_recording || is_preview;
-    const bool overlay = (cfg && cfg->overlay_enabled != 0);
-
     if (ipc_active) {
         while (true) {
             const uint32_t read_slot = g_dx12.slots.pick_oldest_pending(generation);
@@ -1053,9 +1052,15 @@ void dx12_on_present(IDXGISwapChain* swap) {
 
     const uint32_t free_slot = g_dx12.slots.acquire_free_slot();
     const uint32_t write_slot = (free_slot < kStagingSlots) ? free_slot : static_cast<uint32_t>(g_dx12.frame_idx % kStagingSlots);
-    const bool can_capture = capture_now && free_slot < kStagingSlots &&
-                             g_dx12.fence->GetCompletedValue() >= g_dx12.slot_fence_val[write_slot];
-    const bool can_overlay = overlay && g_dx12.fence->GetCompletedValue() >= g_dx12.slot_fence_val[write_slot];
+    const bool slot_fence_ready = g_dx12.fence->GetCompletedValue() >= g_dx12.slot_fence_val[write_slot];
+    if (slot_fence_ready && !g_dx12.retired[write_slot].empty()) {
+        g_dx12.retired[write_slot].clear();
+    }
+    const auto decision = decide_capture(cfg, g_ipc_ring, free_slot < kStagingSlots && slot_fence_ready,
+                                         now_qpc, g_dx12.qpc_freq, g_dx12.cadence);
+    const bool can_capture = decision.capture_now();
+    const bool can_overlay = (cfg && cfg->overlay_enabled != 0) && slot_fence_ready &&
+                             (free_slot < kStagingSlots || !g_dx12.slots.slots[write_slot].pending);
     if (can_capture || can_overlay) {
         ComPtr<IDXGISwapChain3> swap3;
         ComPtr<ID3D12Resource> backbuf;
@@ -1068,11 +1073,11 @@ void dx12_on_present(IDXGISwapChain* swap) {
                 FAILED(g_dx12.cmd_list->Reset(g_dx12.cmd_alloc[write_slot].Get(), nullptr))) return;
 
             if (can_capture) {
-                record_capture_commands(g_dx12.cmd_list.Get(), backbuf.Get(), write_slot, cfg, now_qpc, is_preview, generation);
+                record_capture_commands(g_dx12.cmd_list.Get(), backbuf.Get(), write_slot, cfg, now_qpc, decision.is_preview, generation);
             }
             if (can_overlay) {
                 const double rec_fps = cfg ? (static_cast<double>(cfg->actual_rec_fps_x10) / 10.0) : 0.0;
-                record_overlay_commands(g_dx12.cmd_list.Get(), backbuf.Get(), fps, rec_fps,
+                record_overlay_commands(g_dx12.cmd_list.Get(), backbuf.Get(), write_slot, fps, rec_fps,
                                         cfg && cfg->recording != 0, recording_activity(cfg), now_qpc, g_dx12.qpc_freq,
                                         static_cast<OverlayCorner>(cfg->overlay_corner));
             }
@@ -1090,6 +1095,7 @@ void dx12_on_present(IDXGISwapChain* swap) {
                 return;
             }
             g_dx12.slot_fence_val[write_slot] = fval;
+            g_dx12.last_submitted_slot = write_slot;
         }
     }
 
@@ -1097,14 +1103,30 @@ void dx12_on_present(IDXGISwapChain* swap) {
     {
         std::lock_guard tlock(g_track_mutex);
         g_dx12.heuristic.end_frame_prune();
-        if ((g_dx12.frame_idx % 120) == 0 && g_known_depth_res.size() > 64) {
+        if ((g_dx12.frame_idx % 120) == 0) {
             const auto active = g_dx12.heuristic.ranked_candidates();
-            std::unordered_map<uintptr_t, ComPtr<ID3D12Resource>> kept;
-            for (const auto& c : active) {
-                auto it = g_known_depth_res.find(c.key);
-                if (it != g_known_depth_res.end()) kept[c.key] = it->second;
+            auto is_active_key = [&](uintptr_t k) {
+                return std::any_of(active.begin(), active.end(), [&](const auto& c) { return c.key == k; });
+            };
+            if (g_known_depth_res.size() > 64) {
+                std::erase_if(g_known_depth_res, [&](const auto& kv) { return !is_active_key(kv.first); });
             }
-            g_known_depth_res.swap(kept);
+            if (g_dsv_map.size() > 256) {
+                std::erase_if(g_dsv_map, [&](const auto& kv) {
+                    return !is_active_key(reinterpret_cast<uintptr_t>(kv.second.resource.Get()));
+                });
+            }
+            if (g_res_state.size() > 256) {
+                std::erase_if(g_res_state, [&](const auto& kv) {
+                    return !is_active_key(reinterpret_cast<uintptr_t>(kv.first));
+                });
+            }
+            if (g_cmdlist_barriers.size() > 256) {
+                // Only prune already-drained command lists; never drop pending barriers for worker threads.
+                std::erase_if(g_cmdlist_barriers, [](const auto& kv) { return kv.second.empty(); });
+            }
+            if (g_cmdlist_viewports.size() > 256) g_cmdlist_viewports.clear();
+            if (g_cmdlist_bound_depth.size() > 256) g_cmdlist_bound_depth.clear();
         }
         g_dx12.heuristic.begin_frame(g_dx12.frame_idx);
     }
@@ -1134,12 +1156,40 @@ bool install_dx12_hooks() {
     }
     if (!ok) return false;
 
+    // Ensure DXGI Present/Present1/ResizeBuffers are hooked even in pure-DX12 apps that never load d3d11.dll.
+    if (!dxgi_swapchain_hooks_installed()) {
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"DepthRecDummyDX12";
+        RegisterClassExW(&wc);
+        HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 100, 100, nullptr, nullptr, wc.hInstance, nullptr);
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGISwapChain1> swap1;
+        if (hwnd && SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            DXGI_SWAP_CHAIN_DESC1 scd{};
+            scd.Width = 100;
+            scd.Height = 100;
+            scd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            scd.SampleDesc.Count = 1;
+            scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+            scd.BufferCount = 2;
+            scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+            if (SUCCEEDED(factory->CreateSwapChainForHwnd(queue.Get(), hwnd, &scd, nullptr, nullptr, &swap1))) {
+                void** swap_vt = *reinterpret_cast<void***>(swap1.Get());
+                install_dxgi_swapchain_hooks(swap_vt, true);
+            }
+        }
+        if (hwnd) DestroyWindow(hwnd);
+        UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    }
+
+    std::lock_guard lifecycle(hook_lifecycle_mutex());
     void** queue_vt = *reinterpret_cast<void***>(queue.Get());
     void** dev_vt = *reinterpret_cast<void***>(dev.Get());
     void** cmd_vt = *reinterpret_cast<void***>(cmd_list.Get());
 
     MH_CreateHook(queue_vt[10], reinterpret_cast<void*>(hkExecuteCommandLists), reinterpret_cast<void**>(&oExecuteCommandLists));
-    MH_CreateHook(dev_vt[14], reinterpret_cast<void*>(hkCreateDescriptorHeap), reinterpret_cast<void**>(&oCreateDescriptorHeap));
     MH_CreateHook(dev_vt[21], reinterpret_cast<void*>(hkCreateDepthStencilView), reinterpret_cast<void**>(&oCreateDepthStencilView));
     MH_CreateHook(dev_vt[23], reinterpret_cast<void*>(hkCopyDescriptors), reinterpret_cast<void**>(&oCopyDescriptors));
     MH_CreateHook(dev_vt[24], reinterpret_cast<void*>(hkCopyDescriptorsSimple), reinterpret_cast<void**>(&oCopyDescriptorsSimple));
@@ -1151,7 +1201,6 @@ bool install_dx12_hooks() {
 }
 
 void remove_dx12_hooks() {
-    MH_DisableHook(MH_ALL_HOOKS);
     std::lock_guard lock(g_mutex);
     wait_gpu_idle();
     release_size_dependent();
@@ -1159,12 +1208,15 @@ void remove_dx12_hooks() {
         CloseHandle(g_dx12.fence_event);
         g_dx12.fence_event = nullptr;
     }
-    g_dsv_map.clear();
-    g_known_depth_res.clear();
-    g_res_state.clear();
-    g_cmdlist_barriers.clear();
-    g_cmdlist_viewports.clear();
-    g_cmdlist_bound_depth.clear();
+    {
+        std::lock_guard tlock(g_track_mutex);
+        g_dsv_map.clear();
+        g_known_depth_res.clear();
+        g_res_state.clear();
+        g_cmdlist_barriers.clear();
+        g_cmdlist_viewports.clear();
+        g_cmdlist_bound_depth.clear();
+    }
     g_dx12 = Dx12State{};
 }
 

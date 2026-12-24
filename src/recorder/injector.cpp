@@ -28,7 +28,7 @@ std::wstring format_win32_error(const wchar_t* step, DWORD err) {
     return out;
 }
 
-bool is_compatible_process(DWORD pid, DWORD self_pid) {
+bool is_compatible_process(DWORD pid, DWORD self_pid, bool has_hook32) {
     if (pid <= 4 || pid == self_pid) return false;
     HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
     if (!proc) return false;
@@ -38,21 +38,22 @@ bool is_compatible_process(DWORD pid, DWORD self_pid) {
         CloseHandle(proc);
         return false;
     }
-    if (is_wow64) {
-        wchar_t exe_dir[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
-        const auto p32 = std::filesystem::path(exe_dir).parent_path() / L"depth_hook32.dll";
-        if (!std::filesystem::exists(p32)) {
-            CloseHandle(proc);
-            return false;
-        }
+    if (is_wow64 && !has_hook32) {
+        CloseHandle(proc);
+        return false;
     }
 
-    HMODULE mods[256]{};
+    std::vector<HMODULE> mods(1024);
     DWORD needed = 0;
     bool has_gfx = false;
-    if (EnumProcessModulesEx(proc, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) {
-        const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), 256);
+    if (EnumProcessModulesEx(proc, mods.data(), static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed, LIST_MODULES_ALL)) {
+        if (needed > mods.size() * sizeof(HMODULE)) {
+            mods.resize(needed / sizeof(HMODULE));
+            if (!EnumProcessModulesEx(proc, mods.data(), static_cast<DWORD>(mods.size() * sizeof(HMODULE)), &needed, LIST_MODULES_ALL)) {
+                needed = 0;
+            }
+        }
+        const DWORD count = std::min<DWORD>(needed / sizeof(HMODULE), static_cast<DWORD>(mods.size()));
         wchar_t mod_name[MAX_PATH]{};
         for (DWORD i = 0; i < count; ++i) {
             if (GetModuleBaseNameW(proc, mods[i], mod_name, MAX_PATH)) {
@@ -92,11 +93,15 @@ std::vector<ProcessEntry> list_processes() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return list;
 
+    wchar_t exe_dir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    const bool has_hook32 = std::filesystem::exists(std::filesystem::path(exe_dir).parent_path() / L"depth_hook32.dll");
+
     const DWORD self_pid = GetCurrentProcessId();
     PROCESSENTRY32W pe{sizeof(pe)};
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (is_compatible_process(pe.th32ProcessID, self_pid)) {
+            if (is_compatible_process(pe.th32ProcessID, self_pid, has_hook32)) {
                 std::wstring label = pe.szExeFile;
                 auto it = pid_titles.find(pe.th32ProcessID);
                 if (it != pid_titles.end() && !it->second.empty()) {
@@ -169,49 +174,16 @@ bool inject_dll(DWORD pid, const std::wstring& dll_path, std::wstring* out_error
         return rc == 0;
     }
 
-    const size_t bytes = (dll_path.size() + 1) * sizeof(wchar_t);
-    void* remote_mem = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (!remote_mem) {
-        if (out_error) *out_error = format_win32_error(L"VirtualAllocEx", GetLastError());
-        CloseHandle(proc);
-        return false;
-    }
-
-    bool ok = WriteProcessMemory(proc, remote_mem, dll_path.c_str(), bytes, nullptr) != FALSE;
-    if (!ok) {
-        if (out_error) *out_error = format_win32_error(L"WriteProcessMemory", GetLastError());
-    } else {
-        auto load_lib = reinterpret_cast<LPTHREAD_START_ROUTINE>(
-            GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
-        HANDLE thread = CreateRemoteThread(proc, nullptr, 0, load_lib, remote_mem, 0, nullptr);
-        if (thread) {
-            const DWORD wait = WaitForSingleObject(thread, 5000);
-            if (wait != WAIT_OBJECT_0) {
-                const DWORD error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
-                ok = false;
-                // The loader thread may still be reading the remote path.
-                remote_mem = nullptr;
-                if (out_error) *out_error = format_win32_error(L"Waiting for the capture DLL to load", error);
-            } else {
-                DWORD remote_ret = 0;
-                if (!GetExitCodeThread(thread, &remote_ret)) {
-                    ok = false;
-                    if (out_error) *out_error = format_win32_error(L"GetExitCodeThread", GetLastError());
-                } else if (remote_ret == 0) {
-                    ok = false;
-                    if (out_error) *out_error = L"LoadLibraryW returned NULL inside target process (architecture mismatch or blocked DLL).";
-                }
-            }
-            CloseHandle(thread);
+    const SameArchInjectResult res = inject_dll_same_arch(proc, dll_path);
+    CloseHandle(proc);
+    if (!res.ok && out_error) {
+        if (res.load_returned_null) {
+            *out_error = L"LoadLibraryW returned NULL inside target process (architecture mismatch or blocked DLL).";
         } else {
-            ok = false;
-            if (out_error) *out_error = format_win32_error(L"CreateRemoteThread", GetLastError());
+            *out_error = format_win32_error(res.step ? res.step : L"inject_dll", res.error);
         }
     }
-
-    if (remote_mem) VirtualFreeEx(proc, remote_mem, 0, MEM_RELEASE);
-    CloseHandle(proc);
-    return ok;
+    return res.ok;
 }
 
 bool launch_and_inject(const std::wstring& exe_path, const std::wstring& dll_path, DWORD& out_pid, std::wstring* out_error) {

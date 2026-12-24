@@ -39,23 +39,17 @@ public:
     }
 
     void write_w(const char* tag, const std::wstring& msg) {
-        if (msg.empty()) return;
-        const int bytes = WideCharToMultiByte(CP_UTF8, 0, msg.data(), static_cast<int>(msg.size()),
-                                              nullptr, 0, nullptr, nullptr);
-        if (bytes <= 0) return;
-        std::string utf8(static_cast<size_t>(bytes), '\0');
-        if (WideCharToMultiByte(CP_UTF8, 0, msg.data(), static_cast<int>(msg.size()),
-                                utf8.data(), bytes, nullptr, nullptr) > 0) {
-            std::lock_guard lock(mutex_);
-            append_unlocked(tag, utf8.c_str());
-        }
+        const std::string utf8 = wide_to_utf8(msg);
+        if (utf8.empty()) return;
+        std::lock_guard lock(mutex_);
+        append_unlocked(tag, utf8.c_str());
     }
 
     void drain_shared(const SharedConfig* cfg) {
         if (!cfg) return;
         const LONG head = InterlockedCompareExchange(const_cast<volatile LONG*>(&cfg->log_write_seq), 0, 0);
-        if (head <= read_seq_) return;
         std::lock_guard lock(mutex_);
+        if (head <= read_seq_) return;
         if (head - read_seq_ > static_cast<LONG>(kLogRingSize)) {
             read_seq_ = head - static_cast<LONG>(kLogRingSize);
         }
@@ -65,11 +59,6 @@ public:
             ++read_seq_;
             append_raw_unlocked(entry);
         }
-    }
-
-    void reset_shared_cursor() {
-        std::lock_guard lock(mutex_);
-        read_seq_ = 0;
     }
 
     bool snapshot(uint64_t& in_out_version, std::wstring& out_text) {

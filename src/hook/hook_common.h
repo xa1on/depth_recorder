@@ -4,35 +4,88 @@
 #include "depth_heuristic.h"
 #include "fps_overlay_font.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace dr {
 
+inline std::mutex& ipc_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::mutex& hook_lifecycle_mutex() {
+    static std::mutex m;
+    return m;
+}
+
+inline std::atomic<int32_t>& active_detours() {
+    static std::atomic<int32_t> count{0};
+    return count;
+}
+
+inline std::atomic<bool>& unload_requested() {
+    static std::atomic<bool> flag{false};
+    return flag;
+}
+
+struct DetourScope {
+    DetourScope() { active_detours().fetch_add(1, std::memory_order_acq_rel); }
+    ~DetourScope() { active_detours().fetch_sub(1, std::memory_order_acq_rel); }
+    DetourScope(const DetourScope&) = delete;
+    DetourScope& operator=(const DetourScope&) = delete;
+};
+
 inline void ensure_ipc_connected(SharedConfigView& cfg_view, IpcRing& ring) {
-    if (!cfg_view.get()) cfg_view.open_or_create(false);
+    std::lock_guard lock(ipc_mutex());
+    if (cfg_view.get() && ring.event_handle()) return;
+
+    static ULONGLONG last_retry_ms = 0;
+    static bool logged_ring_err = false;
+    const ULONGLONG now_ms = GetTickCount64();
+    if (!cfg_view.get()) {
+        if (last_retry_ms != 0 && (now_ms - last_retry_ms) < 250) return;
+        last_retry_ms = now_ms;
+        if (!cfg_view.open_or_create(false)) return;
+        logged_ring_err = false;
+    }
     if (!ring.event_handle()) {
-        if (!ring.open_or_create(false) && cfg_view.get()) {
-            InterlockedExchange(&cfg_view.get()->dropped_frames, static_cast<LONG>(GetLastError()) + 100000);
+        if (!ring.open_or_create(false)) {
+            if (!logged_ring_err && cfg_view.get()) {
+                logged_ring_err = true;
+                log_push(cfg_view.get(), "IPC", "Failed to open frame ring (err=%lu)", GetLastError());
+            }
+        } else {
+            logged_ring_err = false;
         }
     }
 }
 
-inline double tick_fps_and_telemetry(SharedConfig* cfg, int32_t backend_id, int64_t& last_qpc,
-                                     int64_t qpc_freq, LONG& last_cycle_seq,
-                                     uint32_t& selected_depth_idx, int64_t& out_now_qpc) {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    out_now_qpc = now.QuadPart;
+struct DepthSelection {
+    uint64_t pinned_key = 0;
+    uint32_t selected_index = 0;
+    LONG last_cycle_seq = -1;
+    LONG pending_cycles = 0;
+};
 
-    double fps = 60.0;
+inline double tick_fps_and_telemetry(SharedConfig* cfg, int32_t backend_id, int64_t& last_qpc,
+                                     int64_t qpc_freq, double& smoothed_fps,
+                                     DepthSelection& depth_sel, int64_t& out_now_qpc) {
+    out_now_qpc = qpc_now();
+
     if (last_qpc != 0 && qpc_freq > 0) {
-        const double dt = static_cast<double>(now.QuadPart - last_qpc) / static_cast<double>(qpc_freq);
-        if (dt > 1e-5) fps = 1.0 / dt;
+        const double dt = static_cast<double>(out_now_qpc - last_qpc) / static_cast<double>(qpc_freq);
+        if (dt > 1e-5) {
+            const double inst_fps = 1.0 / dt;
+            smoothed_fps = (smoothed_fps <= 0.0) ? inst_fps : (smoothed_fps * 0.85 + inst_fps * 0.15);
+        }
     }
-    last_qpc = now.QuadPart;
+    last_qpc = out_now_qpc;
+    const double fps = smoothed_fps > 0.0 ? smoothed_fps : 60.0;
 
     if (cfg) {
         InterlockedExchange(&cfg->hooked_pid, static_cast<LONG>(GetCurrentProcessId()));
@@ -43,29 +96,67 @@ inline double tick_fps_and_telemetry(SharedConfig* cfg, int32_t backend_id, int6
         }
         InterlockedExchange(&cfg->current_fps_x10, static_cast<LONG>(fps * 10.0));
         if (cfg->recording) InterlockedIncrement(&cfg->presented_frames);
-        if (cfg->cycle_depth_seq != last_cycle_seq) {
-            last_cycle_seq = cfg->cycle_depth_seq;
-            selected_depth_idx++;
+        const LONG seq = cfg->cycle_depth_seq;
+        if (depth_sel.last_cycle_seq < 0) {
+            depth_sel.last_cycle_seq = seq;
+        } else if (seq != depth_sel.last_cycle_seq) {
+            const LONG delta = seq - depth_sel.last_cycle_seq;
+            depth_sel.last_cycle_seq = seq;
+            if (delta > 0) depth_sel.pending_cycles += delta;
         }
     }
     return fps;
 }
 
 inline bool select_depth_candidate(const std::vector<DepthCandidate>& ranked, SharedConfig* cfg,
-                                   uint32_t& selected_depth_idx, DepthCandidate& out_cand) {
+                                   DepthSelection& sel, DepthCandidate& out_cand) {
     if (cfg) {
         const LONG prev_cnt = InterlockedExchange(&cfg->candidate_depth_count, static_cast<LONG>(ranked.size()));
         if (prev_cnt != static_cast<LONG>(ranked.size())) {
             log_push(cfg, "DEPTH", "Depth candidates: %zu", ranked.size());
         }
-        if (!ranked.empty()) {
-            selected_depth_idx %= static_cast<uint32_t>(ranked.size());
-            InterlockedExchange(&cfg->selected_depth_index, static_cast<LONG>(selected_depth_idx));
+    }
+    if (ranked.empty()) {
+        sel.pinned_key = 0;
+        sel.selected_index = 0;
+        sel.pending_cycles = 0;
+        return false;
+    }
+
+    size_t idx = 0;
+    bool found_pinned = false;
+    if (sel.pinned_key != 0) {
+        for (size_t i = 0; i < ranked.size(); ++i) {
+            if (ranked[i].key == sel.pinned_key) {
+                idx = i;
+                found_pinned = true;
+                break;
+            }
         }
     }
-    if (ranked.empty()) return false;
-    out_cand = ranked[selected_depth_idx % ranked.size()];
+    if (!found_pinned) {
+        idx = 0;
+    }
+    if (sel.pending_cycles > 0) {
+        idx = (idx + static_cast<size_t>(sel.pending_cycles)) % ranked.size();
+        sel.pending_cycles = 0;
+    }
+    sel.pinned_key = ranked[idx].key;
+    sel.selected_index = static_cast<uint32_t>(idx);
+    if (cfg) {
+        InterlockedExchange(&cfg->selected_depth_index, static_cast<LONG>(sel.selected_index));
+    }
+    out_cand = ranked[idx];
     return true;
+}
+
+inline uint64_t active_depth_key_for_clear(const std::vector<DepthCandidate>& ranked, const DepthSelection& sel) {
+    if (sel.pinned_key != 0) {
+        for (const auto& c : ranked) {
+            if (c.key == sel.pinned_key) return sel.pinned_key;
+        }
+    }
+    return ranked.empty() ? 0 : ranked[0].key;
 }
 
 inline bool should_capture_preview_now(int64_t now_qpc, int64_t qpc_freq, int64_t& last_preview_qpc) {
@@ -87,6 +178,38 @@ inline bool should_capture_recording_now(int64_t now_qpc, int64_t qpc_freq, uint
     if (eligible < next_capture_qpc) return false;
     next_capture_qpc += ((eligible - next_capture_qpc) / period + 1) * period;
     return true;
+}
+
+struct CaptureCadence {
+    LONG last_capture_generation = -1;
+    int64_t last_preview_qpc = 0;
+    int64_t last_cap_qpc = 0;
+};
+
+struct CaptureDecision {
+    bool ipc_active = false;
+    bool is_recording = false;
+    bool is_preview = false;
+    bool capture_now() const { return is_recording || is_preview; }
+};
+
+inline CaptureDecision decide_capture(SharedConfig* cfg, const IpcRing& ring, bool have_slot,
+                                      int64_t now_qpc, int64_t qpc_freq, CaptureCadence& cadence) {
+    CaptureDecision d{};
+    d.ipc_active = (cfg && (cfg->recording != 0 || cfg->preview_enabled != 0) && ring.event_handle() != nullptr);
+    if (cfg && cadence.last_capture_generation != cfg->capture_generation) {
+        cadence.last_capture_generation = cfg->capture_generation;
+        cadence.last_cap_qpc = 0;
+        cadence.last_preview_qpc = 0;
+    }
+    if (!have_slot || !d.ipc_active) return d;
+    if (cfg->recording != 0) {
+        d.is_recording = should_capture_recording_now(now_qpc, qpc_freq,
+                                                      static_cast<uint32_t>(cfg->target_rec_fps), cadence.last_cap_qpc);
+    } else if (cfg->preview_enabled != 0) {
+        d.is_preview = should_capture_preview_now(now_qpc, qpc_freq, cadence.last_preview_qpc);
+    }
+    return d;
 }
 
 inline void publish_frame(IpcRing& ring, SharedConfig* cfg, const FrameHeader& hdr) {
@@ -203,8 +326,8 @@ inline DepthConvertParams make_depth_convert_params(uint32_t w, uint32_t h, uint
     p.mode = mode;
     p.linearize = cfg ? static_cast<uint32_t>(cfg->linearize) : 1;
     p.reversed_z = cfg ? static_cast<uint32_t>(cfg->reversed_z) : 1;
-    p.z_near = cfg ? cfg->z_near : 0.1f;
-    p.z_far = cfg ? cfg->z_far : 500.0f;
+    p.z_near = read_z_near(cfg);
+    p.z_far = read_z_far(cfg);
     p.source_scale_x = static_cast<float>(source_w) / static_cast<float>(w);
     p.source_scale_y = static_cast<float>(source_h) / static_cast<float>(h);
     if (region && region->left >= 0 && region->top >= 0 && region->width >= 64 && region->height >= 64 &&

@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace dr {
 
@@ -58,6 +59,83 @@ inline void encode_rgb24(float d, uint8_t& r, uint8_t& g, uint8_t& b) {
 inline float decode_rgb24(uint8_t r, uint8_t g, uint8_t b) {
     const uint32_t u24 = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
     return static_cast<float>(static_cast<double>(u24) / 16777215.0);
+}
+
+struct AutoDepthConfig {
+    bool linearize = true;
+    bool reversed_z = true;
+    float z_near = 0.1f;
+    float z_far = 500.0f;
+};
+
+// Solves directly for z_near/z_far so the median scene depth maps to mid-gray (0.5).
+// LinearizeDepth(d) = d / (d + R * (1 - d)) where R = z_far / z_near:
+//   - larger R -> darker output; smaller R -> brighter output
+//   - exact ratio placing median hardware depth d50 at 0.5 is R = d50 / (1 - d50).
+inline AutoDepthConfig compute_auto_depth_config(int32_t backend, bool cur_linearize, bool cur_reversed_z,
+                                                 float cur_z_near, float cur_z_far,
+                                                 const std::vector<uint8_t>& lumas) {
+    const bool is_gl = (backend == 2);
+    AutoDepthConfig out{};
+    out.linearize = true;
+    out.reversed_z = !is_gl;
+    const float default_near = is_gl ? 0.5f : 0.1f;
+    const float default_far = is_gl ? 150.0f : 500.0f;
+    out.z_near = default_near;
+    out.z_far = default_far;
+
+    if (lumas.size() < 16) return out;
+
+    const double cur_ratio = std::clamp(
+        static_cast<double>(cur_z_far) / std::max(static_cast<double>(cur_z_near), 1e-4),
+        1.01, 1e6);
+
+    std::vector<double> depths;
+    depths.reserve(lumas.size());
+    for (uint8_t v : lumas) {
+        if (v == 0 || v == 255) continue; // Ignore clipped black/white pixels (e.g. skybox/near-clip)
+        const double y = static_cast<double>(v) / 255.0;
+        double d = cur_linearize
+            ? (y * cur_ratio) / (1.0 + y * (cur_ratio - 1.0))
+            : y;
+        if (cur_linearize) {
+            if (out.reversed_z != cur_reversed_z) d = 1.0 - d;
+        } else if (out.reversed_z) {
+            d = 1.0 - d;
+        }
+        depths.push_back(std::clamp(d, 1e-6, 1.0 - 1e-6));
+    }
+
+    double target_ratio = static_cast<double>(default_far / default_near);
+    const bool flipped_z = cur_linearize && (out.reversed_z != cur_reversed_z);
+    if (depths.size() >= 16 && (!flipped_z || depths.size() * 10 >= lumas.size())) {
+        std::nth_element(depths.begin(), depths.begin() + depths.size() / 2, depths.end());
+        const double d50 = depths[depths.size() / 2];
+        target_ratio = std::clamp(d50 / (1.0 - d50), 1.2, 500000.0);
+    } else if (!flipped_z) {
+        // Almost all pixels were clipped to 0 or 255: step ratio in the direction that unclips them.
+        std::vector<uint8_t> sorted = lumas;
+        std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
+        const uint8_t p50 = sorted[sorted.size() / 2];
+        if (p50 < 128) {
+            target_ratio = std::max(1.2, cur_ratio / 8.0);
+        } else {
+            target_ratio = std::min(500000.0, cur_ratio * 8.0);
+        }
+    }
+
+    double zn = default_near;
+    double zf = zn * target_ratio;
+    if (zf < 10.0) {
+        zf = 10.0;
+        zn = std::clamp(zf / target_ratio, 0.01, 9.9);
+    } else if (zf > 10000.0) {
+        zf = 10000.0;
+        zn = std::clamp(zf / target_ratio, 0.01, 9.9);
+    }
+    out.z_near = static_cast<float>(zn);
+    out.z_far = static_cast<float>(zf);
+    return out;
 }
 
 } // namespace dr

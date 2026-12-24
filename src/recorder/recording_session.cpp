@@ -6,18 +6,6 @@
 
 namespace dr {
 
-int64_t qpc_now() {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return now.QuadPart;
-}
-
-int64_t qpc_frequency() {
-    LARGE_INTEGER frequency{};
-    QueryPerformanceFrequency(&frequency);
-    return frequency.QuadPart;
-}
-
 namespace {
 
 class RecordingTimer {
@@ -249,9 +237,11 @@ void prepare_selected_window(RecorderAppState& app) {
         app.encoder_failed_generation == generation || app.discard_output) return;
 
     FrameHeader profile{};
+    std::wstring extra_flags;
     {
         std::lock_guard lock(app.recording.mutex);
         profile = app.recording.preview_profile;
+        extra_flags = app.extra_ffmpeg_flags;
     }
     if (!profile.color_bytes || profile.capture_generation != generation) return;
     EncoderSettings settings;
@@ -261,7 +251,7 @@ void prepare_selected_window(RecorderAppState& app) {
     settings.depth_mode = static_cast<DepthMode>(profile.depth_mode);
     settings.color_is_rgba = profile.color_is_rgba != 0;
     settings.software_only = app.software_encoder;
-    settings.extra_ffmpeg_flags = app.extra_ffmpeg_flags;
+    settings.extra_ffmpeg_flags = std::move(extra_flags);
     const bool ready = app.encoder.prepare(profile.width, profile.height, settings);
     if (ready) {
         app.log.write("ENC", "Encoder prepared: %ux%u @ %u fps (depth=%u mode=%u)",

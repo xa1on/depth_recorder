@@ -58,13 +58,6 @@ try {
     if ($LASTEXITCODE -ne 0 -or $encoders -notmatch '\blibx264\b' -or $encoders -notmatch '\butvideo\b') {
         throw 'The package requires the x264 software fallback and UtVideo.'
     }
-    $gpuInclude = Select-String -LiteralPath (Join-Path $x64 'CMakeCache.txt') -Pattern '^DEPTH_RECORDER_NVENC_INCLUDE:PATH=.+$' -Quiet
-    if ($gpuInclude) {
-        $demuxers = & $ffmpeg -hide_banner -demuxers 2>&1 | Out-String
-        if ($LASTEXITCODE -ne 0 -or $demuxers -notmatch '(?m)^\s*D\s+h264\s') {
-            throw 'GPU recording requires the H.264 demuxer from the current tools/build-ffmpeg.sh.'
-        }
-    }
     $requiredComponents = @('ffmpeg', 'x264', 'nv-codec-headers')
     if ($hasAmf) { $requiredComponents += 'amf' }
     foreach ($component in $requiredComponents) {
@@ -78,6 +71,7 @@ try {
     $null = New-Item -ItemType Directory -Path $Output -Force
     $out = (Resolve-Path -LiteralPath $Output).Path
     $staging = Join-Path $out ("staging-" + [Guid]::NewGuid().ToString('N'))
+    try {
     $portable = Join-Path $staging 'DepthRecorder'
     $source = Join-Path $staging 'DepthRecorder-source'
     $null = New-Item -ItemType Directory -Path $portable,$source -Force
@@ -137,6 +131,9 @@ try {
     Write-ReleaseZip $portable $portableZip
     Write-ReleaseZip $source $sourceZip
     Get-FileHash -LiteralPath $portableZip,$sourceZip -Algorithm SHA256
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue }
+    }
 } finally {
     Pop-Location
 }

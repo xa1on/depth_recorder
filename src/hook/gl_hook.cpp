@@ -6,12 +6,15 @@
 #include <windows.h>
 #include <GL/gl.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace dr {
@@ -62,6 +65,13 @@ constexpr GLenum kGL_BLEND_DST_ALPHA = 0x80CA;
 constexpr GLenum kGL_TEXTURE_WIDTH = 0x1000;
 constexpr GLenum kGL_TEXTURE_HEIGHT = 0x1001;
 constexpr GLenum kGL_TEXTURE_2D_MULTISAMPLE = 0x9100;
+constexpr GLenum kGL_TEXTURE_BINDING_2D_MULTISAMPLE = 0x9104;
+constexpr GLenum kGL_PACK_ROW_LENGTH = 0x0D02;
+constexpr GLenum kGL_PACK_SKIP_ROWS = 0x0D03;
+constexpr GLenum kGL_PACK_SKIP_PIXELS = 0x0D04;
+constexpr GLenum kGL_SYNC_GPU_COMMANDS_COMPLETE = 0x9117;
+constexpr GLenum kGL_TIMEOUT_EXPIRED = 0x911B;
+constexpr GLenum kGL_WAIT_FAILED = 0x911D;
 
 constexpr uint32_t kPboSlots = 3;
 constexpr uintptr_t kDefaultFboDepthKey = 0xFFFFFFFFULL;
@@ -123,10 +133,20 @@ PFN_glDrawArrays oGlDrawArrays = nullptr;
 PFN_glDrawElements oGlDrawElements = nullptr;
 PFN_glEnd oGlEnd = nullptr;
 
-PFN_glBindFramebuffer oGlBindFramebuffer = nullptr;
-PFN_glFramebufferTexture2D oGlFramebufferTexture2D = nullptr;
-PFN_glDrawArraysInstanced oGlDrawArraysInstanced = nullptr;
-PFN_glDrawElementsInstanced oGlDrawElementsInstanced = nullptr;
+PFN_glBindFramebuffer oGlBindFramebuffer[2]{};
+PFN_glFramebufferTexture2D oGlFramebufferTexture2D[2]{};
+PFN_glDrawArraysInstanced oGlDrawArraysInstanced[2]{};
+PFN_glDrawElementsInstanced oGlDrawElementsInstanced[2]{};
+
+thread_local bool g_in_gl_hook = false;
+
+struct GlInternalScope {
+    bool prev;
+    GlInternalScope() : prev(g_in_gl_hook) { g_in_gl_hook = true; }
+    ~GlInternalScope() { g_in_gl_hook = prev; }
+    GlInternalScope(const GlInternalScope&) = delete;
+    GlInternalScope& operator=(const GlInternalScope&) = delete;
+};
 
 // Internal GL dispatch table
 struct GlDispatch {
@@ -196,8 +216,8 @@ struct GlState {
     uint64_t frame_idx = 0;
     int64_t qpc_freq = 0;
     int64_t last_qpc = 0;
-    LONG last_cycle_seq = 0;
-    uint32_t selected_depth_idx = 0;
+    double smoothed_fps = 0.0;
+    DepthSelection depth_sel;
 
     GLuint dummy_vao = 0;
 
@@ -212,6 +232,8 @@ struct GlState {
 
     // Clear snapshot
     GLuint clear_snap_tex = 0;
+    uint32_t clear_snap_w = 0;
+    uint32_t clear_snap_h = 0;
     uintptr_t clear_snap_key = 0;
     bool clear_snap_valid_this_frame = false;
 
@@ -221,9 +243,7 @@ struct GlState {
     uint32_t depth_pbo_bpp[kPboSlots]{};
     void* slot_fence[kPboSlots]{};
     CaptureSlotTracker<kPboSlots> slots;
-    LONG last_capture_generation = -1;
-    int64_t last_preview_qpc = 0;
-    int64_t last_cap_qpc = 0;
+    CaptureCadence cadence;
 
     // FPS overlay resources
     GLuint overlay_prog = 0;
@@ -240,11 +260,13 @@ struct GlState {
     std::unordered_map<GLuint, FboDepthInfo> fbo_depths;
 
     DepthHeuristic heuristic;
-    std::vector<uint8_t> color_pack_buf;
-    std::vector<uint8_t> depth_pack_buf;
 };
 
 std::recursive_mutex g_mutex;
+std::unordered_set<void*> g_hooked_gl_procs;
+std::atomic<bool> g_gl_capture_active{false};
+std::atomic<bool> g_gl_cleaned_up{true};
+std::atomic<uint32_t> g_pending_draws{0};
 GlDispatch g_gl_fn;
 GlState g_gl;
 
@@ -339,7 +361,8 @@ out vec2 vUV;
 void main() {
     vec2 pos = vec2((gl_VertexID == 1) ? 3.0 : -1.0,
                     (gl_VertexID == 2) ? 3.0 : -1.0);
-    vUV = 0.5 * (pos + 1.0);
+    // Flip Y on GPU so depth PBO readback is already top-down (flat memcpy, no CPU row flip).
+    vUV = vec2(0.5 * (pos.x + 1.0), 1.0 - 0.5 * (pos.y + 1.0));
     gl_Position = vec4(pos, 0.0, 1.0);
 }
 )";
@@ -445,6 +468,7 @@ void main() {
 
 // RAII helper to save and restore OpenGL state touched by hook passes
 struct GlStateGuard {
+    GlInternalScope internal_scope;
     GLint draw_fbo = 0;
     GLint read_fbo = 0;
     GLint prog = 0;
@@ -477,9 +501,9 @@ struct GlStateGuard {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d);
         glGetIntegerv(kGL_PIXEL_PACK_BUFFER_BINDING, &pbo);
         glGetIntegerv(GL_PACK_ALIGNMENT, &pack_align);
-        glGetIntegerv(0x0D02, &pack_row_length);
-        glGetIntegerv(0x0D03, &pack_skip_rows);
-        glGetIntegerv(0x0D04, &pack_skip_pixels);
+        glGetIntegerv(kGL_PACK_ROW_LENGTH, &pack_row_length);
+        glGetIntegerv(kGL_PACK_SKIP_ROWS, &pack_skip_rows);
+        glGetIntegerv(kGL_PACK_SKIP_PIXELS, &pack_skip_pixels);
         glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack_align);
         glGetIntegerv(GL_READ_BUFFER, &read_buf);
         glGetIntegerv(GL_VIEWPORT, vp);
@@ -504,9 +528,9 @@ struct GlStateGuard {
         g_gl_fn.ActiveTexture(static_cast<GLenum>(active_tex));
         g_gl_fn.BindBuffer(kGL_PIXEL_PACK_BUFFER, static_cast<GLuint>(pbo));
         glPixelStorei(GL_PACK_ALIGNMENT, pack_align);
-        glPixelStorei(0x0D02, pack_row_length);
-        glPixelStorei(0x0D03, pack_skip_rows);
-        glPixelStorei(0x0D04, pack_skip_pixels);
+        glPixelStorei(kGL_PACK_ROW_LENGTH, pack_row_length);
+        glPixelStorei(kGL_PACK_SKIP_ROWS, pack_skip_rows);
+        glPixelStorei(kGL_PACK_SKIP_PIXELS, pack_skip_pixels);
         glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_align);
         glReadBuffer(static_cast<GLenum>(read_buf));
         glViewport(vp[0], vp[1], vp[2], vp[3]);
@@ -521,7 +545,8 @@ struct GlStateGuard {
 };
 
 void release_size_dependent() {
-    if (!g_gl_fn.loaded || !wglGetCurrentContext()) return;
+    if (!g_gl_fn.loaded || !g_gl.hglrc || wglGetCurrentContext() != g_gl.hglrc) return;
+    GlInternalScope internal_scope;
     g_gl.slots.reset_all();
     for (uint32_t i = 0; i < kPboSlots; ++i) {
         if (g_gl.color_pbo[i]) { g_gl_fn.DeleteBuffers(1, &g_gl.color_pbo[i]); g_gl.color_pbo[i] = 0; }
@@ -537,8 +562,25 @@ void release_size_dependent() {
     del_tex(g_gl.out_rgba_tex);
     del_tex(g_gl.default_depth_tex);
     del_tex(g_gl.clear_snap_tex);
+    g_gl.clear_snap_w = 0;
+    g_gl.clear_snap_h = 0;
     g_gl.width = 0;
     g_gl.height = 0;
+}
+
+void cleanup_gl_context_objects() {
+    release_size_dependent();
+    if (g_gl_fn.loaded && g_gl.hglrc && wglGetCurrentContext() == g_gl.hglrc) {
+        GlInternalScope internal_scope;
+        if (g_gl.depth_conv_fbo) { g_gl_fn.DeleteFramebuffers(1, &g_gl.depth_conv_fbo); g_gl.depth_conv_fbo = 0; }
+        if (g_gl.dummy_vao) { g_gl_fn.DeleteVertexArrays(1, &g_gl.dummy_vao); g_gl.dummy_vao = 0; }
+        if (g_gl.depth_2d.prog) { g_gl_fn.DeleteProgram(g_gl.depth_2d.prog); g_gl.depth_2d.prog = 0; }
+        if (g_gl.depth_msaa.prog) { g_gl_fn.DeleteProgram(g_gl.depth_msaa.prog); g_gl.depth_msaa.prog = 0; }
+        if (g_gl.overlay_prog) { g_gl_fn.DeleteProgram(g_gl.overlay_prog); g_gl.overlay_prog = 0; }
+        if (g_gl.font_tex) { glDeleteTextures(1, &g_gl.font_tex); g_gl.font_tex = 0; }
+    }
+    g_gl.initialized = false;
+    g_gl_cleaned_up.store(true, std::memory_order_release);
 }
 
 GLuint create_tex2d(uint32_t w, uint32_t h, GLenum internal_fmt, GLenum fmt, GLenum type) {
@@ -562,13 +604,13 @@ bool ensure_pipeline(HDC hdc) {
         const bool hooks = g_gl.hooks_installed;
         g_gl = GlState{};
         g_gl.hooks_installed = hooks;
+        g_pending_draws.store(0, std::memory_order_relaxed);
     }
 
     if (!g_gl.initialized) {
+        GlInternalScope internal_scope;
         g_gl.hglrc = ctx;
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq);
-        g_gl.qpc_freq = freq.QuadPart;
+        g_gl.qpc_freq = qpc_frequency();
 
         g_gl_fn.GenVertexArrays(1, &g_gl.dummy_vao);
         g_gl_fn.GenFramebuffers(1, &g_gl.depth_conv_fbo);
@@ -583,6 +625,7 @@ bool ensure_pipeline(HDC hdc) {
         }
 
         g_gl.initialized = true;
+        g_gl_cleaned_up.store(false, std::memory_order_release);
     }
 
     HWND hwnd = WindowFromDC(hdc);
@@ -628,14 +671,18 @@ void ensure_depth_pbo(uint32_t slot, uint32_t bpp) {
     g_gl.depth_pbo_bpp[slot] = bpp;
 }
 
-bool copy_pbo_flipped_to(GLuint pbo, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* dst) {
+bool copy_pbo_to(GLuint pbo, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* dst, bool flip_vertical) {
     g_gl_fn.BindBuffer(kGL_PIXEL_PACK_BUFFER, pbo);
     const auto* src = static_cast<const uint8_t*>(g_gl_fn.MapBuffer(kGL_PIXEL_PACK_BUFFER, kGL_READ_ONLY));
     if (src) {
         const size_t row_bytes = static_cast<size_t>(w) * bpp;
-        for (uint32_t y = 0; y < h; ++y) {
-            std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                        src + static_cast<size_t>(h - 1 - y) * row_bytes, row_bytes);
+        if (!flip_vertical) {
+            std::memcpy(dst, src, row_bytes * h);
+        } else {
+            for (uint32_t y = 0; y < h; ++y) {
+                std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
+                            src + static_cast<size_t>(h - 1 - y) * row_bytes, row_bytes);
+            }
         }
         const bool valid = g_gl_fn.UnmapBuffer(kGL_PIXEL_PACK_BUFFER) == GL_TRUE;
         g_gl_fn.BindBuffer(kGL_PIXEL_PACK_BUFFER, 0);
@@ -652,8 +699,6 @@ void draw_fps_overlay(double fps, double rec_fps, bool recording, RecordingActiv
     const bool text_changed = g_gl.overlay_cache.update(fps, rec_fps, recording, activity, now_qpc, qpc_freq);
     const uint32_t bw = g_gl.overlay_cache.bw;
     const uint32_t bh = g_gl.overlay_cache.bh;
-
-    GlStateGuard guard;
 
     const bool recreated = (!g_gl.font_tex || g_gl.font_w != bw || g_gl.font_h != bh);
     if (recreated) {
@@ -689,13 +734,12 @@ void draw_fps_overlay(double fps, double rec_fps, bool recording, RecordingActiv
 }
 
 void flush_pending_slots(SharedConfig* cfg, LONG generation) {
-    GlStateGuard guard;
     while (true) {
         const uint32_t read_slot = g_gl.slots.pick_oldest_pending(generation);
         if (read_slot >= kPboSlots) break;
         const GLenum wait = g_gl_fn.ClientWaitSync(g_gl.slot_fence[read_slot], 0, 0);
-        if (wait == 0x911B /* GL_TIMEOUT_EXPIRED */) break;
-        if (wait == 0x911D /* GL_WAIT_FAILED */) {
+        if (wait == kGL_TIMEOUT_EXPIRED) break;
+        if (wait == kGL_WAIT_FAILED) {
             g_gl_fn.DeleteSync(g_gl.slot_fence[read_slot]);
             g_gl.slot_fence[read_slot] = nullptr;
             g_gl.slots.slots[read_slot].pending = false;
@@ -708,11 +752,11 @@ void flush_pending_slots(SharedConfig* cfg, LONG generation) {
         const bool published = g_gl.slots.try_publish_slot(
             read_slot, g_ipc_ring, cfg, g_gl.frame_idx, g_gl.qpc_freq, g_gl.width, g_gl.height,
             [&](uint8_t* dst) -> bool {
-                return has_color && copy_pbo_flipped_to(g_gl.color_pbo[read_slot], g_gl.width, g_gl.height, 4, dst);
+                return has_color && copy_pbo_to(g_gl.color_pbo[read_slot], g_gl.width, g_gl.height, 4, dst, true);
             },
             [&](uint8_t* dst) -> bool {
-                return has_depth && copy_pbo_flipped_to(g_gl.depth_pbo[read_slot], g_gl.width, g_gl.height,
-                                                        g_gl.depth_pbo_bpp[read_slot], dst);
+                return has_depth && copy_pbo_to(g_gl.depth_pbo[read_slot], g_gl.width, g_gl.height,
+                                                g_gl.depth_pbo_bpp[read_slot], dst, false);
             });
         if (!published) break;
         g_gl_fn.DeleteSync(g_gl.slot_fence[read_slot]);
@@ -720,9 +764,7 @@ void flush_pending_slots(SharedConfig* cfg, LONG generation) {
     }
 }
 
-void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG generation) {
-    GlStateGuard guard;
-    const uint32_t write_slot = g_gl.slots.acquire_free_slot();
+void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool preview_only, LONG generation) {
     if (write_slot >= kPboSlots) return;
 
     const bool want_depth = (cfg && cfg->depth_enabled != 0);
@@ -731,7 +773,7 @@ void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG g
     uint32_t depth_bpp = 0;
 
     DepthCandidate cand{};
-    const bool has_cand = select_depth_candidate(g_gl.heuristic.ranked_candidates(), cfg, g_gl.selected_depth_idx, cand);
+    const bool has_cand = select_depth_candidate(g_gl.heuristic.ranked_candidates(), cfg, g_gl.depth_sel, cand);
 
     if (want_depth && has_cand && g_gl.depth_conv_fbo) {
         GLuint depth_tex = 0;
@@ -767,13 +809,12 @@ void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG g
                 glBindTexture(tex_target, depth_tex);
                 GLint prev_cmp = GL_NONE, prev_min = GL_NEAREST, prev_mag = GL_NEAREST;
                 if (!multisampled) {
-                glGetTexParameteriv(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, &prev_cmp);
-                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &prev_min);
-                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &prev_mag);
-                glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, GL_NONE);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-
+                    glGetTexParameteriv(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, &prev_cmp);
+                    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &prev_min);
+                    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &prev_mag);
+                    glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, GL_NONE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 }
                 glViewport(0, 0, static_cast<GLsizei>(g_gl.width), static_cast<GLsizei>(g_gl.height));
                 glDisable(GL_SCISSOR_TEST);
@@ -802,17 +843,16 @@ void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG g
 
                 if (!multisampled) {
                     glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, prev_cmp);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, prev_min);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, prev_mag);
-
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, prev_min);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, prev_mag);
                 }
                 ensure_depth_pbo(write_slot, depth_bpp);
                 g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_gl.depth_conv_fbo);
                 glReadBuffer(kGL_COLOR_ATTACHMENT0);
                 glPixelStorei(GL_PACK_ALIGNMENT, 1);
-                glPixelStorei(0x0D02, 0);
-                glPixelStorei(0x0D03, 0);
-                glPixelStorei(0x0D04, 0);
+                glPixelStorei(kGL_PACK_ROW_LENGTH, 0);
+                glPixelStorei(kGL_PACK_SKIP_ROWS, 0);
+                glPixelStorei(kGL_PACK_SKIP_PIXELS, 0);
                 g_gl_fn.BindBuffer(kGL_PIXEL_PACK_BUFFER, g_gl.depth_pbo[write_slot]);
                 glReadPixels(0, 0, static_cast<GLsizei>(g_gl.width), static_cast<GLsizei>(g_gl.height),
                              (depth_bpp == 1) ? kGL_RED : GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -831,9 +871,9 @@ void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG g
         g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, 0);
         glReadBuffer(dbl ? GL_BACK : GL_FRONT);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
-        glPixelStorei(0x0D02 /*GL_PACK_ROW_LENGTH*/, 0);
-        glPixelStorei(0x0D03 /*GL_PACK_SKIP_ROWS*/, 0);
-        glPixelStorei(0x0D04 /*GL_PACK_SKIP_PIXELS*/, 0);
+        glPixelStorei(kGL_PACK_ROW_LENGTH, 0);
+        glPixelStorei(kGL_PACK_SKIP_ROWS, 0);
+        glPixelStorei(kGL_PACK_SKIP_PIXELS, 0);
         g_gl_fn.BindBuffer(kGL_PIXEL_PACK_BUFFER, g_gl.color_pbo[write_slot]);
         glReadPixels(0, 0, static_cast<GLsizei>(g_gl.width), static_cast<GLsizei>(g_gl.height),
                      kGL_BGRA, GL_UNSIGNED_BYTE, nullptr);
@@ -844,71 +884,104 @@ void capture_frame(SharedConfig* cfg, int64_t now_qpc, bool preview_only, LONG g
         g_gl_fn.DeleteSync(g_gl.slot_fence[write_slot]);
         g_gl.slot_fence[write_slot] = nullptr;
     }
-    g_gl.slot_fence[write_slot] = g_gl_fn.FenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
+    g_gl.slot_fence[write_slot] = g_gl_fn.FenceSync(kGL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (g_gl.slot_fence[write_slot]) {
         g_gl.slots.mark_queued(write_slot, now_qpc, generation, preview_only, mode,
                                capture_color, captured_depth, depth_bpp, false);
     }
 }
 
-void record_active_draw() {
-    if (g_gl.width == 0 || g_gl.height == 0) return;
-    std::lock_guard lock(g_mutex);
+void flush_pending_draws_locked() {
+    const uint32_t count = g_pending_draws.exchange(0, std::memory_order_acq_rel);
+    if (count == 0 || g_gl.width == 0 || g_gl.height == 0) {
+        return;
+    }
     if (g_gl.current_draw_fbo == 0) {
-        g_gl.heuristic.record_draw(kDefaultFboDepthKey, g_gl.width, g_gl.height, g_gl.width, g_gl.height);
+        for (uint32_t i = 0; i < count; ++i) {
+            g_gl.heuristic.record_draw(kDefaultFboDepthKey, g_gl.width, g_gl.height, g_gl.width, g_gl.height);
+        }
         g_gl.heuristic.set_region(kDefaultFboDepthKey, g_gl.render_region);
     } else {
         auto it = g_gl.fbo_depths.find(g_gl.current_draw_fbo);
         if (it != g_gl.fbo_depths.end() && it->second.tex != 0) {
             const uintptr_t key = static_cast<uintptr_t>(it->second.tex);
-            g_gl.heuristic.record_draw(key, it->second.width, it->second.height, g_gl.width, g_gl.height);
+            for (uint32_t i = 0; i < count; ++i) {
+                g_gl.heuristic.record_draw(key, it->second.width, it->second.height, g_gl.width, g_gl.height);
+            }
             g_gl.heuristic.set_region(key, g_gl.render_region);
         }
     }
 }
 
+void record_active_draw() {
+    if (g_in_gl_hook ||
+        !g_gl_capture_active.load(std::memory_order_relaxed) ||
+        unload_requested().load(std::memory_order_relaxed)) {
+        return;
+    }
+    // Batch draw counts on the active FBO; flushed on FBO/viewport/clear/swap boundaries.
+    if (g_pending_draws.load(std::memory_order_relaxed) < 100000) {
+        g_pending_draws.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // Hook implementations
 BOOL WINAPI hkWglSwapBuffers(HDC hdc) {
+    DetourScope detour;
+    if (unload_requested().load(std::memory_order_acquire)) {
+        std::lock_guard lock(g_mutex);
+        g_gl_capture_active.store(false, std::memory_order_release);
+        if (g_gl.initialized && wglGetCurrentContext() == g_gl.hglrc) {
+            cleanup_gl_context_objects();
+        }
+        return oWglSwapBuffers(hdc);
+    }
     {
         std::lock_guard lock(g_mutex);
-        if (!g_config_view.get()) g_config_view.open_or_create(false);
-        const LONG generation = g_config_view.get() ? g_config_view.get()->capture_generation : -1;
+        flush_pending_draws_locked();
+        ensure_ipc_connected(g_config_view, g_ipc_ring);
+        SharedConfig* cfg = g_config_view.get();
+        const LONG generation = cfg ? cfg->capture_generation : -1;
         HWND hwnd = WindowFromDC(hdc);
         RECT rc{};
-        const uint32_t w = (hwnd && GetClientRect(hwnd, &rc)) ? static_cast<uint32_t>(rc.right - rc.left) : 0;
-        const uint32_t h = (hwnd && GetClientRect(hwnd, &rc)) ? static_cast<uint32_t>(rc.bottom - rc.top) : 0;
-        const bool selected = !g_config_view.get() ||
-            register_and_is_selected_swapchain(g_config_view.get(), reinterpret_cast<uint64_t>(hwnd ? hwnd : reinterpret_cast<HWND>(hdc)), w, h, hwnd);
-        if (selected && ensure_pipeline(hdc)) {
-            ensure_ipc_connected(g_config_view, g_ipc_ring);
-            SharedConfig* cfg = g_config_view.get();
+        const bool rect_ok = hwnd && GetClientRect(hwnd, &rc);
+        const uint32_t w = rect_ok ? static_cast<uint32_t>(rc.right - rc.left) : 0;
+        const uint32_t h = rect_ok ? static_cast<uint32_t>(rc.bottom - rc.top) : 0;
+        const bool selected = cfg &&
+            register_and_is_selected_swapchain(cfg, reinterpret_cast<uint64_t>(hwnd ? hwnd : reinterpret_cast<HWND>(hdc)), w, h, hwnd);
+        const bool capture_or_overlay = selected &&
+            (cfg->recording || cfg->preview_enabled || cfg->overlay_enabled);
+        g_gl_capture_active.store(capture_or_overlay, std::memory_order_release);
+        if (capture_or_overlay && ensure_pipeline(hdc)) {
             int64_t now_qpc = 0;
             const double fps = tick_fps_and_telemetry(cfg, 2, g_gl.last_qpc, g_gl.qpc_freq,
-                                                      g_gl.last_cycle_seq, g_gl.selected_depth_idx, now_qpc);
+                                                      g_gl.smoothed_fps, g_gl.depth_sel, now_qpc);
 
             const bool ipc_active = (cfg && (cfg->recording != 0 || cfg->preview_enabled != 0) && g_ipc_ring.event_handle() != nullptr);
-            if (ipc_active) {
+            const bool has_pending = ipc_active && (g_gl.slots.pick_oldest_pending(generation) < kPboSlots);
+            if (!ipc_active) g_gl.slots.reset_all();
+
+            // Drain completed PBOs before acquiring a free slot so back-to-back captures can reuse slots immediately.
+            std::optional<GlStateGuard> guard;
+            if (has_pending) {
+                guard.emplace();
                 flush_pending_slots(cfg, generation);
-            } else {
-                g_gl.slots.reset_all();
-            }
-            if (cfg && g_gl.last_capture_generation != cfg->capture_generation) {
-                g_gl.last_capture_generation = cfg->capture_generation;
-                g_gl.last_cap_qpc = 0;
-            }
-            const bool is_recording = (ipc_active && cfg->recording != 0 &&
-                                       should_capture_recording_now(now_qpc, g_gl.qpc_freq,
-                                                                    static_cast<uint32_t>(cfg->target_rec_fps), g_gl.last_cap_qpc));
-            const bool is_preview = (ipc_active && cfg->recording == 0 && cfg->preview_enabled != 0 &&
-                                     should_capture_preview_now(now_qpc, g_gl.qpc_freq, g_gl.last_preview_qpc));
-            if (is_recording || is_preview) {
-                capture_frame(cfg, now_qpc, is_preview, generation);
             }
 
-            if (cfg && cfg->overlay_enabled != 0) {
-                const double rec_fps = static_cast<double>(cfg->actual_rec_fps_x10) / 10.0;
-                draw_fps_overlay(fps, rec_fps, cfg->recording != 0, recording_activity(cfg), now_qpc, g_gl.qpc_freq,
-                                 static_cast<OverlayCorner>(cfg->overlay_corner));
+            const uint32_t write_slot = g_gl.slots.acquire_free_slot();
+            const auto decision = decide_capture(cfg, g_ipc_ring, write_slot < kPboSlots, now_qpc, g_gl.qpc_freq, g_gl.cadence);
+            const bool draw_overlay = (cfg && cfg->overlay_enabled != 0);
+
+            if (decision.capture_now() || draw_overlay) {
+                if (!guard) guard.emplace();
+                if (decision.capture_now()) {
+                    capture_frame(cfg, write_slot, now_qpc, decision.is_preview, generation);
+                }
+                if (draw_overlay) {
+                    const double rec_fps = static_cast<double>(cfg->actual_rec_fps_x10) / 10.0;
+                    draw_fps_overlay(fps, rec_fps, cfg->recording != 0, recording_activity(cfg), now_qpc, g_gl.qpc_freq,
+                                     static_cast<OverlayCorner>(cfg->overlay_corner));
+                }
             }
 
             g_gl.frame_idx++;
@@ -920,25 +993,35 @@ BOOL WINAPI hkWglSwapBuffers(HDC hdc) {
     return oWglSwapBuffers(hdc);
 }
 
+template <size_t V>
 void APIENTRY hkGlBindFramebuffer(GLenum target, GLuint framebuffer) {
-    if (target == kGL_FRAMEBUFFER || target == kGL_DRAW_FRAMEBUFFER) {
+    DetourScope detour;
+    if (!g_in_gl_hook &&
+        !unload_requested().load(std::memory_order_acquire) &&
+        (target == kGL_FRAMEBUFFER || target == kGL_DRAW_FRAMEBUFFER)) {
         std::lock_guard lock(g_mutex);
+        flush_pending_draws_locked();
         g_gl.current_draw_fbo = framebuffer;
     }
-    oGlBindFramebuffer(target, framebuffer);
+    oGlBindFramebuffer[V](target, framebuffer);
 }
 
+template <size_t V>
 void APIENTRY hkGlFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, GLuint texture, GLint level) {
-    oGlFramebufferTexture2D(target, attachment, textarget, texture, level);
-    if ((target == kGL_FRAMEBUFFER || target == kGL_DRAW_FRAMEBUFFER) &&
+    DetourScope detour;
+    oGlFramebufferTexture2D[V](target, attachment, textarget, texture, level);
+    if (!g_in_gl_hook &&
+        !unload_requested().load(std::memory_order_acquire) &&
+        (target == kGL_FRAMEBUFFER || target == kGL_DRAW_FRAMEBUFFER) &&
         (attachment == kGL_DEPTH_ATTACHMENT || attachment == kGL_DEPTH_STENCIL_ATTACHMENT)) {
         std::lock_guard lock(g_mutex);
         if (texture == 0) {
             g_gl.fbo_depths.erase(g_gl.current_draw_fbo);
         } else {
+            GlInternalScope internal_scope;
             const bool msaa = (textarget == kGL_TEXTURE_2D_MULTISAMPLE);
             const GLenum bind_target = msaa ? kGL_TEXTURE_2D_MULTISAMPLE : GL_TEXTURE_2D;
-            const GLenum binding_enum = msaa ? 0x9104 /* GL_TEXTURE_BINDING_2D_MULTISAMPLE */ : GL_TEXTURE_BINDING_2D;
+            const GLenum binding_enum = msaa ? kGL_TEXTURE_BINDING_2D_MULTISAMPLE : GL_TEXTURE_BINDING_2D;
             GLint tw = 0, th = 0, prev_tex = 0;
             glGetIntegerv(binding_enum, &prev_tex);
             glBindTexture(bind_target, texture);
@@ -951,8 +1034,12 @@ void APIENTRY hkGlFramebufferTexture2D(GLenum target, GLenum attachment, GLenum 
 }
 
 void APIENTRY hkGlViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
-    {
+    DetourScope detour;
+    if (!g_in_gl_hook &&
+        !unload_requested().load(std::memory_order_acquire) &&
+        g_gl_capture_active.load(std::memory_order_relaxed)) {
         std::lock_guard lock(g_mutex);
+        flush_pending_draws_locked();
         g_gl.render_region = {static_cast<float>(x), static_cast<float>(y),
                               static_cast<float>(width), static_cast<float>(height)};
     }
@@ -960,8 +1047,12 @@ void APIENTRY hkGlViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
 }
 
 void APIENTRY hkGlClear(GLbitfield mask) {
-    if ((mask & GL_DEPTH_BUFFER_BIT) && g_gl.width > 0) {
+    DetourScope detour;
+    if (!g_in_gl_hook &&
+        !unload_requested().load(std::memory_order_acquire) &&
+        (mask & GL_DEPTH_BUFFER_BIT) && g_gl_capture_active.load(std::memory_order_relaxed) && g_gl.width > 0) {
         std::lock_guard lock(g_mutex);
+        flush_pending_draws_locked();
         uintptr_t key = 0;
         uint32_t w = 0, h = 0;
         if (g_gl.current_draw_fbo == 0) {
@@ -977,22 +1068,39 @@ void APIENTRY hkGlClear(GLbitfield mask) {
             }
         }
         if (key != 0) {
-            const auto ranked = g_gl.heuristic.ranked_candidates();
-            if (!ranked.empty() && ranked[0].key == key && ranked[0].draw_calls >= 5 && g_gl_fn.loaded) {
-                if (!g_gl.clear_snap_tex) {
-                    g_gl.clear_snap_tex = create_tex2d(g_gl.width, g_gl.height, kGL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
+            SharedConfig* cfg = g_config_view.get();
+            const bool want_depth = (cfg && cfg->depth_enabled != 0);
+            if (want_depth) {
+                const auto ranked = g_gl.heuristic.ranked_candidates();
+                const uint64_t target_key = active_depth_key_for_clear(ranked, g_gl.depth_sel);
+                bool has_enough_draws = false;
+                for (const auto& c : ranked) {
+                    if (c.key == target_key) { has_enough_draws = (c.draw_calls >= 5); break; }
                 }
-                if (g_gl.clear_snap_tex && w == g_gl.width && h == g_gl.height) {
-                    GLint prev_read = 0, prev_tex = 0;
-                    glGetIntegerv(kGL_READ_FRAMEBUFFER_BINDING, &prev_read);
-                    glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
-                    g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_gl.current_draw_fbo);
-                    glBindTexture(GL_TEXTURE_2D, g_gl.clear_snap_tex);
-                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
-                    glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
-                    g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read));
-                    g_gl.clear_snap_key = key;
-                    g_gl.clear_snap_valid_this_frame = true;
+                if (target_key == key && has_enough_draws && g_gl_fn.loaded) {
+                    GlInternalScope internal_scope;
+                    if (g_gl.clear_snap_tex && (g_gl.clear_snap_w != w || g_gl.clear_snap_h != h)) {
+                        glDeleteTextures(1, &g_gl.clear_snap_tex);
+                        g_gl.clear_snap_tex = 0;
+                        g_gl.clear_snap_valid_this_frame = false;
+                    }
+                    if (!g_gl.clear_snap_tex) {
+                        g_gl.clear_snap_tex = create_tex2d(w, h, kGL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT);
+                        g_gl.clear_snap_w = w;
+                        g_gl.clear_snap_h = h;
+                    }
+                    if (g_gl.clear_snap_tex) {
+                        GLint prev_read = 0, prev_tex = 0;
+                        glGetIntegerv(kGL_READ_FRAMEBUFFER_BINDING, &prev_read);
+                        glGetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+                        g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, g_gl.current_draw_fbo);
+                        glBindTexture(GL_TEXTURE_2D, g_gl.clear_snap_tex);
+                        glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, static_cast<GLsizei>(w), static_cast<GLsizei>(h));
+                        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(prev_tex));
+                        g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, static_cast<GLuint>(prev_read));
+                        g_gl.clear_snap_key = key;
+                        g_gl.clear_snap_valid_this_frame = true;
+                    }
                 }
             }
             g_gl.heuristic.record_clear(key, w, h, g_gl.width, g_gl.height);
@@ -1002,49 +1110,77 @@ void APIENTRY hkGlClear(GLbitfield mask) {
 }
 
 void APIENTRY hkGlDrawArrays(GLenum mode, GLint first, GLsizei count) {
+    DetourScope detour;
     record_active_draw();
     oGlDrawArrays(mode, first, count);
 }
 
 void APIENTRY hkGlDrawElements(GLenum mode, GLsizei count, GLenum type, const void* indices) {
+    DetourScope detour;
     record_active_draw();
     oGlDrawElements(mode, count, type, indices);
 }
 
 void APIENTRY hkGlEnd() {
+    DetourScope detour;
     record_active_draw();
     oGlEnd();
 }
 
+template <size_t V>
 void APIENTRY hkGlDrawArraysInstanced(GLenum mode, GLint first, GLsizei count, GLsizei instancecount) {
+    DetourScope detour;
     record_active_draw();
-    oGlDrawArraysInstanced(mode, first, count, instancecount);
+    oGlDrawArraysInstanced[V](mode, first, count, instancecount);
 }
 
+template <size_t V>
 void APIENTRY hkGlDrawElementsInstanced(GLenum mode, GLsizei count, GLenum type, const void* indices, GLsizei instancecount) {
+    DetourScope detour;
     record_active_draw();
-    oGlDrawElementsInstanced(mode, count, type, indices, instancecount);
+    oGlDrawElementsInstanced[V](mode, count, type, indices, instancecount);
+}
+
+template <typename Pfn>
+void install_gl_ext_hook(PROC real, void* detour, Pfn& orig_slot) {
+    if (!real) return;
+    std::lock_guard lifecycle_lock(hook_lifecycle_mutex());
+    if (unload_requested().load(std::memory_order_acquire)) return;
+    std::lock_guard lock(g_mutex);
+    void* target = reinterpret_cast<void*>(real);
+    if (orig_slot || g_hooked_gl_procs.contains(target)) return;
+    if (MH_CreateHook(target, detour, reinterpret_cast<void**>(&orig_slot)) == MH_OK) {
+        if (MH_EnableHook(target) == MH_OK) {
+            g_hooked_gl_procs.insert(target);
+        } else {
+            orig_slot = nullptr;
+        }
+    }
 }
 
 PROC WINAPI hkWglGetProcAddress(LPCSTR name) {
+    DetourScope detour;
     PROC real = oWglGetProcAddress(name);
-    if (!real || !name) return real;
+    if (!real || !name || unload_requested().load(std::memory_order_acquire)) return real;
 
-    if (std::strcmp(name, "glBindFramebuffer") == 0 || std::strcmp(name, "glBindFramebufferEXT") == 0) {
-        if (!oGlBindFramebuffer) oGlBindFramebuffer = reinterpret_cast<PFN_glBindFramebuffer>(real);
-        return reinterpret_cast<PROC>(&hkGlBindFramebuffer);
-    }
-    if (std::strcmp(name, "glFramebufferTexture2D") == 0 || std::strcmp(name, "glFramebufferTexture2DEXT") == 0) {
-        if (!oGlFramebufferTexture2D) oGlFramebufferTexture2D = reinterpret_cast<PFN_glFramebufferTexture2D>(real);
-        return reinterpret_cast<PROC>(&hkGlFramebufferTexture2D);
-    }
-    if (std::strcmp(name, "glDrawArraysInstanced") == 0 || std::strcmp(name, "glDrawArraysInstancedARB") == 0) {
-        if (!oGlDrawArraysInstanced) oGlDrawArraysInstanced = reinterpret_cast<PFN_glDrawArraysInstanced>(real);
-        return reinterpret_cast<PROC>(&hkGlDrawArraysInstanced);
-    }
-    if (std::strcmp(name, "glDrawElementsInstanced") == 0 || std::strcmp(name, "glDrawElementsInstancedARB") == 0) {
-        if (!oGlDrawElementsInstanced) oGlDrawElementsInstanced = reinterpret_cast<PFN_glDrawElementsInstanced>(real);
-        return reinterpret_cast<PROC>(&hkGlDrawElementsInstanced);
+    // Hook the driver's real function pointer via MinHook and return `real` to the app
+    // so unloading depth_hook.dll never leaves dangling pointers inside the target process.
+    if (std::strcmp(name, "glBindFramebuffer") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlBindFramebuffer<0>), oGlBindFramebuffer[0]);
+    } else if (std::strcmp(name, "glBindFramebufferEXT") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlBindFramebuffer<1>), oGlBindFramebuffer[1]);
+    } else if (std::strcmp(name, "glFramebufferTexture2D") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlFramebufferTexture2D<0>), oGlFramebufferTexture2D[0]);
+    } else if (std::strcmp(name, "glFramebufferTexture2DEXT") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlFramebufferTexture2D<1>), oGlFramebufferTexture2D[1]);
+    } else if (std::strcmp(name, "glDrawArraysInstanced") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlDrawArraysInstanced<0>), oGlDrawArraysInstanced[0]);
+    } else if (std::strcmp(name, "glDrawArraysInstancedARB") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlDrawArraysInstanced<1>), oGlDrawArraysInstanced[1]);
+    } else if (std::strcmp(name, "glDrawElementsInstanced") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlDrawElementsInstanced<0>), oGlDrawElementsInstanced[0]);
+    } else if (std::strcmp(name, "glDrawElementsInstancedARB") == 0) {
+        install_gl_ext_hook(real, reinterpret_cast<void*>(&hkGlDrawElementsInstanced<1>), oGlDrawElementsInstanced[1]);
     }
     return real;
 }
@@ -1053,8 +1189,10 @@ PROC WINAPI hkWglGetProcAddress(LPCSTR name) {
 
 bool install_gl_hooks() {
     HMODULE gl = GetModuleHandleW(L"opengl32.dll");
-    if (!gl) gl = LoadLibraryW(L"opengl32.dll");
     if (!gl) return false;
+
+    std::lock_guard lifecycle_lock(hook_lifecycle_mutex());
+    if (unload_requested().load(std::memory_order_acquire)) return false;
 
     auto hook_export = [&](const char* name, void* detour, void** orig) {
         if (FARPROC proc = GetProcAddress(gl, name)) {
@@ -1074,18 +1212,16 @@ bool install_gl_hooks() {
     return g_gl.hooks_installed;
 }
 
+bool gl_cleanup_finished() {
+    return g_gl_cleaned_up.load(std::memory_order_acquire);
+}
+
 void remove_gl_hooks() {
-    MH_DisableHook(MH_ALL_HOOKS);
     std::lock_guard lock(g_mutex);
-    release_size_dependent();
-    if (g_gl_fn.loaded && wglGetCurrentContext()) {
-        if (g_gl.depth_conv_fbo) g_gl_fn.DeleteFramebuffers(1, &g_gl.depth_conv_fbo);
-        if (g_gl.dummy_vao) g_gl_fn.DeleteVertexArrays(1, &g_gl.dummy_vao);
-        if (g_gl.depth_2d.prog) g_gl_fn.DeleteProgram(g_gl.depth_2d.prog);
-        if (g_gl.depth_msaa.prog) g_gl_fn.DeleteProgram(g_gl.depth_msaa.prog);
-        if (g_gl.overlay_prog) g_gl_fn.DeleteProgram(g_gl.overlay_prog);
-        if (g_gl.font_tex) glDeleteTextures(1, &g_gl.font_tex);
-    }
+    g_gl_capture_active.store(false, std::memory_order_release);
+    g_pending_draws.store(0, std::memory_order_relaxed);
+    cleanup_gl_context_objects();
+    g_hooked_gl_procs.clear();
     g_gl = GlState{};
 }
 

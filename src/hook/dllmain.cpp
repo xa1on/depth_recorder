@@ -3,7 +3,9 @@
 #include "dx11_hook.h"
 #include "dx12_hook.h"
 #include "gl_hook.h"
+#include "hook_common.h"
 #include <MinHook.h>
+#include <atomic>
 #include <windows.h>
 
 namespace dr {
@@ -14,38 +16,93 @@ IpcRing g_ipc_ring;
 namespace {
 
 HMODULE g_self_module = nullptr;
-volatile LONG g_detaching = 0;
+std::atomic<bool> g_detaching{false};
+std::atomic<bool> g_cleaned_up{false};
 
 DWORD WINAPI init_thread(LPVOID) {
     if (MH_Initialize() != MH_OK) return 1;
 
-    // Wait briefly for D3D12, D3D11, DXGI, or OpenGL to be loaded
-    for (int i = 0; i < 50; ++i) {
-        if (GetModuleHandleW(L"d3d12.dll") || GetModuleHandleW(L"d3d11.dll") ||
-            GetModuleHandleW(L"dxgi.dll") || GetModuleHandleW(L"opengl32.dll")) {
-            break;
+    bool dx11_installed = false;
+    bool dx12_installed = false;
+    bool gl_installed = false;
+    bool has_start_unload = false;
+    LONG start_unload = 0;
+
+    auto poll_and_install = [&] {
+        if (!dx11_installed && GetModuleHandleW(L"d3d11.dll")) {
+            dx11_installed = dr::install_dx11_hooks();
         }
+        if (!dx12_installed && GetModuleHandleW(L"d3d12.dll")) {
+            dx12_installed = dr::install_dx12_hooks();
+        }
+        if (!gl_installed && GetModuleHandleW(L"opengl32.dll")) {
+            gl_installed = dr::install_gl_hooks();
+        }
+    };
+
+    // Poll faster during startup so newly-loaded graphics modules are hooked promptly.
+    for (int i = 0; i < 50 && !g_detaching.load(std::memory_order_acquire); ++i) {
+        poll_and_install();
+        if (dx11_installed || dx12_installed || gl_installed) break;
         Sleep(50);
     }
 
-    dr::install_dx11_hooks();
-    dr::install_dx12_hooks();
-    dr::install_gl_hooks();
+    while (!g_detaching.load(std::memory_order_acquire)) {
+        poll_and_install();
 
-    if (!dr::g_config_view.get()) dr::g_config_view.open_or_create(false);
-    const LONG start_unload = dr::g_config_view.get() ? dr::g_config_view.get()->unload_seq : 0;
+        bool should_unload = false;
+        {
+            std::lock_guard lock(dr::ipc_mutex());
+            if (!dr::g_config_view.get()) dr::g_config_view.open_or_create(false);
+            if (auto* cfg = dr::g_config_view.get()) {
+                if (!has_start_unload) {
+                    start_unload = cfg->unload_seq;
+                    has_start_unload = true;
+                } else if (cfg->unload_seq != start_unload) {
+                    should_unload = true;
+                }
+            }
+        }
 
-    while (!g_detaching) {
-        if (!dr::g_config_view.get()) dr::g_config_view.open_or_create(false);
-        auto* cfg = dr::g_config_view.get();
-        if (cfg && cfg->unload_seq != start_unload) {
-            dr::remove_dx12_hooks();
-            dr::remove_dx11_hooks();
-            dr::remove_gl_hooks();
+        if (should_unload) {
+            dr::unload_requested().store(true, std::memory_order_release);
+
+            // Allow OpenGL render thread a brief window to delete GL resources on its own context.
+            if (gl_installed) {
+                for (int i = 0; i < 15 && !dr::gl_cleanup_finished(); ++i) {
+                    Sleep(10);
+                }
+            }
+
+            {
+                // Serialize against late hook installations (e.g. hkWglGetProcAddress) so no hook
+                // can be re-enabled after MH_DisableHook(MH_ALL_HOOKS).
+                std::lock_guard hook_lock(dr::hook_lifecycle_mutex());
+                MH_DisableHook(MH_ALL_HOOKS);
+            }
+
+            // Close IPC handles immediately so the recorder sees detach cleanly even if a game thread
+            // is temporarily blocked inside oPresent/oWglSwapBuffers (e.g. VSync or minimized window).
+            {
+                std::lock_guard lock(dr::ipc_mutex());
+                dr::g_ipc_ring.close();
+                dr::g_config_view.close();
+            }
+
+            // Never unmap the DLL while any thread is still inside a detour. Wait until fully quiesced,
+            // waking periodically so process termination exits promptly.
+            while (!g_detaching.load(std::memory_order_acquire) &&
+                   dr::active_detours().load(std::memory_order_acquire) > 0) {
+                Sleep(10);
+            }
+            if (g_detaching.load(std::memory_order_acquire)) return 0;
+
+            if (dx12_installed) dr::remove_dx12_hooks();
+            if (dx11_installed) dr::remove_dx11_hooks();
+            if (gl_installed) dr::remove_gl_hooks();
             MH_Uninitialize();
-            dr::g_ipc_ring.close();
-            dr::g_config_view.close();
-            Sleep(60);
+
+            g_cleaned_up.store(true, std::memory_order_release);
             FreeLibraryAndExitThread(g_self_module, 0);
         }
         Sleep(100);
@@ -55,7 +112,7 @@ DWORD WINAPI init_thread(LPVOID) {
 
 } // namespace
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hModule;
         DisableThreadLibraryCalls(hModule);
@@ -63,14 +120,14 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
             CloseHandle(t);
         }
     } else if (reason == DLL_PROCESS_DETACH) {
-        InterlockedExchange(&g_detaching, 1);
-        dr::remove_dx12_hooks();
-        dr::remove_dx11_hooks();
-        dr::remove_gl_hooks();
-        MH_Uninitialize();
-        dr::g_ipc_ring.close();
-        dr::g_config_view.close();
+        g_detaching.store(true, std::memory_order_release);
+        dr::unload_requested().store(true, std::memory_order_release);
+        // Never run MinHook/D3D/GL teardown under the OS loader lock during process termination
+        // or after init_thread already completed cleanup before FreeLibraryAndExitThread.
+        if (lpvReserved == nullptr && !g_cleaned_up.load(std::memory_order_acquire)) {
+            dr::g_ipc_ring.close();
+            dr::g_config_view.close();
+        }
     }
     return TRUE;
 }
-

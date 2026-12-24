@@ -60,6 +60,7 @@ std::wstring output_padding(uint32_t width, uint32_t height) {
 std::wstring h264_output_options(const std::string& codec, uint32_t width, uint32_t height,
                                  uint32_t quality, bool rgb_input, const std::wstring& extra_flags) {
     std::wstring pixel_format = L" -pix_fmt yuv420p";
+    // NVENC accepts BGRA/RGBA/RGB0 directly and converts to YUV 4:2:0 on GPU, avoiding CPU swscale.
     if (codec == "h264_nvenc") pixel_format = rgb_input ? L"" : L" -pix_fmt nv12";
     if (codec == "h264_amf" || codec == "h264_mf") pixel_format = L" -pix_fmt nv12";
     const std::wstring extra = extra_flags.empty() ? L"" : (L" " + extra_flags);
@@ -94,14 +95,12 @@ std::wstring make_id() {
 
 } // namespace
 
-std::wstring VideoEncoder::new_clip_name() { return make_id(); }
-
-bool VideoEncoder::spawn_pipe(const std::wstring& cmdline, PipeProcess& out) {
+bool VideoEncoder::spawn_pipe(const std::wstring& cmdline, PipeProcess& out, DWORD pipe_buffer_bytes) {
     static std::atomic<uint32_t> sequence{0};
     const std::wstring name = LR"(\\.\pipe\DepthRecorderEncoder-)" +
                               std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(++sequence);
     out.write_pipe = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                                     PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 256 * 1024, 0, 0, nullptr);
+                                     PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, pipe_buffer_bytes, 0, 0, nullptr);
     if (out.write_pipe == INVALID_HANDLE_VALUE) {
         out.write_pipe = nullptr;
         return false;
@@ -127,7 +126,10 @@ bool VideoEncoder::spawn_pipe(const std::wstring& cmdline, PipeProcess& out) {
     if (GetTempPathW(MAX_PATH, temp_dir) && GetTempFileNameW(temp_dir, L"drf", 0, err_file)) {
         out.stderr_file = CreateFileW(err_file, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (out.stderr_file == INVALID_HANDLE_VALUE) out.stderr_file = nullptr;
+        if (out.stderr_file == INVALID_HANDLE_VALUE) {
+            out.stderr_file = nullptr;
+            DeleteFileW(err_file);
+        }
     }
 
     STARTUPINFOW si{sizeof(si)};
@@ -216,7 +218,7 @@ bool VideoEncoder::prepare(uint32_t width, uint32_t height, const EncoderSetting
         }
         PipeProcess probe;
         std::wstring ignored;
-        if (spawn_pipe(probe_cmd, probe) && finish_process(probe, 2000, ignored)) {
+        if (spawn_pipe(probe_cmd, probe, 64 * 1024) && finish_process(probe, 2000, ignored)) {
             prepared_codec_ = candidate;
             return true;
         }
@@ -244,9 +246,11 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
     };
     const wchar_t* color_format = settings.color_is_rgba ? L"rgba" : L"bgra";
     const wchar_t* depth_format = settings.depth_mode == DepthMode::Gray8 ? L"gray" : L"rgb0";
+    const DWORD color_pipe_bytes = std::clamp<DWORD>(color_frame_bytes_, 256 * 1024, 4 * 1024 * 1024);
+    const DWORD depth_pipe_bytes = std::clamp<DWORD>(depth_frame_bytes_, 256 * 1024, 4 * 1024 * 1024);
     const auto launch = [&](const std::wstring& color_output, const std::wstring& depth_output) {
-        if (spawn_pipe(command + raw_input(color_format) + color_output, color_proc_) &&
-            (!has_depth_ || spawn_pipe(command + raw_input(depth_format) + depth_output, depth_proc_))) {
+        if (spawn_pipe(command + raw_input(color_format) + color_output, color_proc_, color_pipe_bytes) &&
+            (!has_depth_ || spawn_pipe(command + raw_input(depth_format) + depth_output, depth_proc_, depth_pipe_bytes))) {
             running_ = true;
             return true;
         }
@@ -308,12 +312,13 @@ bool VideoEncoder::write_frame(const uint8_t* color, uint32_t color_bytes, const
         DWORD transferred = 0;
         if (WriteFile(write.pipe.write_pipe, write.data, write.count, &transferred, &write.operation)) {
             write.ok = transferred == write.count;
-            failed = failed || !write.ok;
+            if (!write.ok) { failed = true; break; }
         } else if (GetLastError() == ERROR_IO_PENDING) {
             write.pending = true;
             pending_events[pending_count++] = write.pipe.write_event;
         } else {
             failed = true;
+            break;
         }
     }
 

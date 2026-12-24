@@ -161,16 +161,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             DWORD written = 0;
             if (length > 0 && static_cast<size_t>(length) < sizeof(stats)) WriteFile(output, stats, static_cast<DWORD>(length), &written, nullptr);
             if (!app.recording.message.empty()) {
-                const std::wstring message = app.recording.message + L"\n";
-                const int bytes = WideCharToMultiByte(CP_UTF8, 0, message.data(), static_cast<int>(message.size()),
-                                                      nullptr, 0, nullptr, nullptr);
-                if (bytes > 0) {
-                    std::string utf8(static_cast<size_t>(bytes), '\0');
-                    if (WideCharToMultiByte(CP_UTF8, 0, message.data(), static_cast<int>(message.size()),
-                                           utf8.data(), bytes, nullptr, nullptr)) {
-                        WriteFile(output, utf8.data(), static_cast<DWORD>(bytes), &written, nullptr);
-                    }
-                }
+                const std::string utf8 = dr::wide_to_utf8(app.recording.message + L"\n");
+                if (!utf8.empty()) WriteFile(output, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
             }
         }
         if (attach_pid) {

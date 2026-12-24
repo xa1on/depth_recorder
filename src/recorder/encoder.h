@@ -22,7 +22,6 @@ public:
     ~VideoEncoder() { stop(false); }
 
     static std::wstring find_ffmpeg();
-    static std::wstring new_clip_name();
 
     bool prepare(uint32_t width, uint32_t height, const EncoderSettings& settings);
     bool start(uint32_t width, uint32_t height, const EncoderSettings& settings);
@@ -45,7 +44,7 @@ private:
         HANDLE stderr_file = nullptr;
     };
 
-    static bool spawn_pipe(const std::wstring& cmdline, PipeProcess& out);
+    static bool spawn_pipe(const std::wstring& cmdline, PipeProcess& out, DWORD pipe_buffer_bytes = 256 * 1024);
     static bool finish_process(PipeProcess& p, DWORD timeout, std::wstring& error);
 
     struct EncoderKey {
