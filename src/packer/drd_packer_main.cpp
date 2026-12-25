@@ -635,12 +635,52 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
     return 0;
 }
 
+std::string sanitize_game_id(std::string_view game_exe) {
+    // Strip path components & trailing .exe, keep only safe lowercase [a-z0-9_-] to prevent path traversal.
+    const size_t slash = game_exe.find_last_of("\\/");
+    if (slash != std::string_view::npos) game_exe.remove_prefix(slash + 1);
+    if (game_exe.size() > 4) {
+        const std::string_view tail = game_exe.substr(game_exe.size() - 4);
+        if ((tail[0] == '.') &&
+            (tail[1] == 'e' || tail[1] == 'E') &&
+            (tail[2] == 'x' || tail[2] == 'X') &&
+            (tail[3] == 'e' || tail[3] == 'E')) {
+            game_exe.remove_suffix(4);
+        }
+    }
+    std::string out;
+    out.reserve(std::min<size_t>(game_exe.size(), 64));
+    for (char c : game_exe) {
+        if (out.size() >= 64) break;
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (u >= 'A' && u <= 'Z') out.push_back(static_cast<char>(u - 'A' + 'a'));
+        else if ((u >= 'a' && u <= 'z') || (u >= '0' && u <= '9') || u == '_' || u == '-') out.push_back(c);
+        else if (!out.empty() && out.back() != '_') out.push_back('_');
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out.empty() ? "unknown" : out;
+}
+
 struct ShardState {
+    fs::path root_dir;
     fs::path out_dir;
+    std::string active_game;
     uint64_t max_bytes = 384ULL * 1024 * 1024;
     uint32_t index = 0;
     TarWriter tar;
     std::vector<fs::path> written_shards;
+
+    bool switch_game(std::string_view game_exe) {
+        const std::string gid = sanitize_game_id(game_exe);
+        if (gid == active_game && !out_dir.empty()) return true;
+        if (tar.is_open() && !tar.close()) return false;
+        active_game = gid;
+        index = 0;
+        out_dir = root_dir / gid;
+        std::error_code ec;
+        fs::create_directories(out_dir, ec);
+        return !ec;
+    }
 
     bool ensure_open() {
         if (tar.is_open() && tar.bytes_written() >= max_bytes) {
@@ -689,6 +729,10 @@ int pack_one_clip(
     if (drd.header().width != info.width || drd.header().height != info.height) {
         std::fprintf(stderr, "Skip %s: dimension mismatch clip_meta=%ux%u vs DRD1=%ux%u\n",
                      clip_dir.string().c_str(), info.width, info.height, drd.header().width, drd.header().height);
+        return 1;
+    }
+    if (!shard.switch_game(info.game_exe)) {
+        std::fprintf(stderr, "Skip %s: failed to prepare per-game shard directory\n", clip_dir.string().c_str());
         return 1;
     }
 
@@ -1130,7 +1174,7 @@ int main(int argc, char** argv) {
         const bool use_nvenc = !software_enc && probe_nvenc_444(ffmpeg, std::max(probe_info.width, 640u), std::max(probe_info.height, 480u));
 
         ShardState shard;
-        shard.out_dir = out_dir;
+        shard.root_dir = out_dir;
         shard.max_bytes = static_cast<uint64_t>(shard_mb * 1024.0 * 1024.0);
         for (const auto& cd : clips) {
             if (pack_one_clip(cd, shard, ffmpeg, use_nvenc, clip_len, clip_stride, zstd_level,
