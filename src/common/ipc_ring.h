@@ -13,21 +13,36 @@ inline constexpr uint32_t kRingSlots = 3;
 inline constexpr uint32_t kMaxSlotPayloadBytes = 68u * 1024u * 1024u;
 inline constexpr size_t   kRingTotalBytes = 4096u + kRingSlots * kMaxSlotPayloadBytes;
 
+enum CaptureFlags : uint32_t {
+    kCaptureFlagNone          = 0u,
+    kCaptureFlagClearSnapUsed = 1u << 0,
+    kCaptureFlagMsaaDepth     = 1u << 1,
+    kCaptureFlagHdrSwapchain  = 1u << 2,
+    kCaptureFlagResMismatch   = 1u << 3,
+};
+
 struct FrameHeader {
-    uint64_t frame_index;
+    uint64_t frame_index;         // Producer present index at flush time (legacy)
     int64_t  qpc_timestamp;
     int64_t  qpc_freq;
     uint32_t width;
     uint32_t height;
-    uint32_t color_bytes;   // BGRA8 or RGBA8: width * height * 4 (0 for depth-only preview)
-    uint32_t depth_bytes;   // 0 if !has_depth; width * height * (1 or 4)
-    uint32_t depth_mode;    // DepthMode
+    uint32_t color_bytes;         // BGRA8 or RGBA8: width * height * 4 (0 for depth-only preview)
+    uint32_t depth_bytes;         // 0 if !has_depth; width * height * (1 or 4)
+    uint32_t depth_mode;          // DepthMode
     uint32_t has_depth;
-    uint8_t  color_is_rgba; // 1 = RGBA8, 0 = BGRA8
-    uint8_t  is_preview_only; // 1 = idle preview or readiness check
+    uint8_t  color_is_rgba;       // 1 = RGBA8, 0 = BGRA8
+    uint8_t  is_preview_only;     // 1 = idle preview or readiness check
     uint8_t  reserved[2]{};
-    LONG capture_generation;
+    LONG     capture_generation;
     uint32_t producer_pid;
+    uint64_t capture_frame_index; // Producer frame index stamped at capture time
+    uint32_t depth_src_width;     // Native depth buffer width prior to sampling
+    uint32_t depth_src_height;    // Native depth buffer height prior to sampling
+    uint32_t depth_src_format;    // API-native format (DXGI_FORMAT / VkFormat / GL enum)
+    float    clear_depth_value;   // Observed hardware clear depth (NaN if unobserved)
+    uint32_t capture_flags;       // CaptureFlags bitmask
+    uint32_t reserved2;
 };
 
 struct RingControlBlock {
@@ -39,24 +54,26 @@ struct RingControlBlock {
     std::atomic<uint64_t> read_idx;
 };
 
-static_assert(sizeof(FrameHeader) == 64);
+static_assert(sizeof(FrameHeader) == 96);
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
 
 class IpcRing {
 public:
     ~IpcRing() { close(); }
 
-    bool open_or_create(bool create_new) {
+    bool open_or_create(bool create_new,
+                        const wchar_t* mapping_name = kRingMappingName,
+                        const wchar_t* event_name = kFrameEventName) {
         const DWORD size_hi = static_cast<DWORD>(static_cast<uint64_t>(kRingTotalBytes) >> 32);
         const DWORD size_lo = static_cast<DWORD>(kRingTotalBytes & 0xFFFFFFFFULL);
         bool existed = false;
         if (create_new) {
-            mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, size_hi, size_lo, kRingMappingName);
+            mapping_ = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, size_hi, size_lo, mapping_name);
             existed = GetLastError() == ERROR_ALREADY_EXISTS;
-            event_ = CreateEventW(nullptr, FALSE, FALSE, kFrameEventName);
+            event_ = CreateEventW(nullptr, FALSE, FALSE, event_name);
         } else {
-            mapping_ = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, kRingMappingName);
-            event_ = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, kFrameEventName);
+            mapping_ = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, mapping_name);
+            event_ = OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, FALSE, event_name);
         }
         if (!mapping_ || !event_) {
             close();
@@ -116,6 +133,11 @@ public:
         const uint64_t r = ctrl_->read_idx.load(std::memory_order_relaxed);
         const uint64_t w = ctrl_->write_idx.load(std::memory_order_acquire);
         if (r == w) return nullptr;
+        if (w < r || (w - r) > kRingSlots) {
+            // Recover cleanly if indices were ever desynced instead of spinning for 2^64 pops.
+            ctrl_->read_idx.store(w, std::memory_order_release);
+            return nullptr;
+        }
 
         const uint8_t* src = slot_ptr(r % kRingSlots);
         std::memcpy(&out_hdr, src, sizeof(FrameHeader));

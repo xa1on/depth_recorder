@@ -23,9 +23,29 @@ inline std::mutex& hook_lifecycle_mutex() {
     return m;
 }
 
-inline std::atomic<int32_t>& active_detours() {
-    static std::atomic<int32_t> count{0};
-    return count;
+struct alignas(64) DetourStripe {
+    std::atomic<int32_t> count{0};
+};
+
+inline constexpr size_t kDetourStripes = 16;
+
+inline DetourStripe* detour_stripes() {
+    static DetourStripe stripes[kDetourStripes]{};
+    return stripes;
+}
+
+inline size_t current_detour_stripe() {
+    thread_local size_t idx = (static_cast<size_t>(GetCurrentThreadId()) * 2654435761u) & (kDetourStripes - 1);
+    return idx;
+}
+
+inline int32_t active_detour_count() {
+    int32_t total = 0;
+    DetourStripe* s = detour_stripes();
+    for (size_t i = 0; i < kDetourStripes; ++i) {
+        total += s[i].count.load(std::memory_order_acquire);
+    }
+    return total;
 }
 
 inline std::atomic<bool>& unload_requested() {
@@ -34,13 +54,19 @@ inline std::atomic<bool>& unload_requested() {
 }
 
 struct DetourScope {
-    DetourScope() { active_detours().fetch_add(1, std::memory_order_acq_rel); }
-    ~DetourScope() { active_detours().fetch_sub(1, std::memory_order_acq_rel); }
+    DetourStripe& stripe;
+    DetourScope() : stripe(detour_stripes()[current_detour_stripe()]) {
+        stripe.count.fetch_add(1, std::memory_order_relaxed);
+    }
+    ~DetourScope() {
+        stripe.count.fetch_sub(1, std::memory_order_release);
+    }
     DetourScope(const DetourScope&) = delete;
     DetourScope& operator=(const DetourScope&) = delete;
 };
 
 inline void ensure_ipc_connected(SharedConfigView& cfg_view, IpcRing& ring) {
+    if (cfg_view.get() && ring.event_handle()) return;
     std::lock_guard lock(ipc_mutex());
     if (cfg_view.get() && ring.event_handle()) return;
 
@@ -173,8 +199,9 @@ inline bool should_capture_recording_now(int64_t now_qpc, int64_t qpc_freq, uint
     const int64_t period = qpc_freq / std::clamp<uint32_t>(target_fps, 1, 240);
     if (period == 0) return true;
     if (!next_capture_qpc) next_capture_qpc = now_qpc;
-    // A slightly early present can fill the next slot without shifting the capture clock.
-    const int64_t eligible = now_qpc + period / 4;
+    // Nearest-frame snapping (3/8 period early window) avoids 2x integer-multiple jitter
+    // (e.g. 60->30 FPS) while preventing multi-frame lag at non-integer ratios (e.g. 85->55 FPS).
+    const int64_t eligible = now_qpc + (period * 3) / 8;
     if (eligible < next_capture_qpc) return false;
     next_capture_qpc += ((eligible - next_capture_qpc) / period + 1) * period;
     return true;
@@ -310,16 +337,24 @@ struct DepthConvertParams {
     uint32_t reversed_z;
     float z_near;
     float z_far;
-    float pad;
+    float clear_depth;
     float source_scale_x;
     float source_scale_y;
     float source_left;
     float source_top;
+    uint32_t composite_post_clear;
+    uint32_t src_width;
+    uint32_t src_height;
+    uint32_t pad2;
 };
+
+static_assert(sizeof(DepthConvertParams) == 64);
 
 inline DepthConvertParams make_depth_convert_params(uint32_t w, uint32_t h, uint32_t source_w, uint32_t source_h,
                                                      uint32_t mode, const SharedConfig* cfg,
-                                                     const DepthRegion* region = nullptr) {
+                                                     const DepthRegion* region = nullptr,
+                                                     bool composite_post_clear = false,
+                                                     float clear_depth = 1.0f) {
     DepthConvertParams p{};
     p.width = w;
     p.height = h;
@@ -328,8 +363,12 @@ inline DepthConvertParams make_depth_convert_params(uint32_t w, uint32_t h, uint
     p.reversed_z = cfg ? static_cast<uint32_t>(cfg->reversed_z) : 1;
     p.z_near = read_z_near(cfg);
     p.z_far = read_z_far(cfg);
+    p.clear_depth = clear_depth;
     p.source_scale_x = static_cast<float>(source_w) / static_cast<float>(w);
     p.source_scale_y = static_cast<float>(source_h) / static_cast<float>(h);
+    p.composite_post_clear = composite_post_clear ? 1u : 0u;
+    p.src_width = source_w;
+    p.src_height = source_h;
     if (region && region->left >= 0 && region->top >= 0 && region->width >= 64 && region->height >= 64 &&
         region->left + region->width <= source_w && region->top + region->height <= source_h &&
         DepthHeuristic::is_plausible_size(static_cast<uint32_t>(region->width), static_cast<uint32_t>(region->height), w, h)) {

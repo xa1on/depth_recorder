@@ -2,15 +2,19 @@
 #include "common/frame_extent.h"
 #include "common/ipc_ring.h"
 #include "hook/slot_ring.h"
+#include "recorder/depth_zstd_writer.h"
 #include "recorder/encoder.h"
 #include "recorder/frame_inbox.h"
 #include "recorder/logger.h"
 #include "recorder/timeline.h"
 
+#include <bit>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -56,11 +60,51 @@ void test_timing() {
         dr::encode_rgb24(depth, r, g, b);
         CHECK(std::fabs(depth - dr::decode_rgb24(r, g, b)) < 1e-6f);
     }
+    // Bit-exact IEEE-754 float32 <-> RGBA8 round-trip & byte shuffle
+    const float edge_floats[] = {0.0f, 1e-7f, 1e-5f, 1e-3f, 0.25f, 0.5f, 0.9999999f, 1.0f};
+    std::vector<float> shuffled_src(std::begin(edge_floats), std::end(edge_floats));
+    for (float f : edge_floats) {
+        uint8_t r{}, g{}, b{}, a{};
+        dr::encode_raw_float32_rgba8(f, r, g, b, a);
+        const float back = dr::decode_raw_float32_rgba8(r, g, b, a);
+        CHECK(std::bit_cast<uint32_t>(f) == std::bit_cast<uint32_t>(back));
+    }
+    std::vector<uint8_t> shuf(shuffled_src.size() * 4), unshuf(shuffled_src.size() * 4);
+    dr::byte_shuffle_4(reinterpret_cast<const uint8_t*>(shuffled_src.data()), shuf.data(), shuffled_src.size());
+    dr::byte_unshuffle_4(shuf.data(), unshuf.data(), shuffled_src.size());
+    CHECK(std::memcmp(shuffled_src.data(), unshuf.data(), unshuf.size()) == 0);
+
+    // Depth stats with 25% sky (clear_depth = 0.0f) + 12.5% sign-bit-tagged post-clear viewmodel
+    std::vector<float> stats_buf(1024, 0.25f);
+    for (size_t i = 0; i < 256; ++i) stats_buf[i] = 0.0f;
+    for (size_t i = 256; i < 384; ++i) stats_buf[i] = -0.8f;
+    stats_buf[1023] = 0.9f;
+    const auto st = dr::compute_depth_stats(stats_buf.data(), stats_buf.size(), 0.0f);
+    CHECK(st.min_val == 0.0f && std::fabs(st.p50_val - 0.25f) < 1e-6f && std::fabs(st.max_val - 0.9f) < 1e-6f);
+    CHECK(std::fabs(st.sky_frac - 0.25f) < 0.02f);
+    CHECK(std::fabs(st.post_clear_frac - 0.125f) < 0.02f);
+
+    // Multi-clear heuristic: skybox (2 draws) -> world (100 draws) -> viewmodel (5 draws) -> HUD (1 draw)
+    // must keep the main 100-draw world snapshot and report draws_after_clear accurately.
+    dr::DepthHeuristic dh;
+    dh.begin_frame(1);
+    for (int i = 0; i < 2; ++i) dh.record_draw(0x111, 1920, 1080, 1920, 1080);
+    CHECK(dh.should_snapshot_before_clear(0x111, 1));
+    dh.record_clear(0x111, 1920, 1080, 1920, 1080);
+    CHECK(dh.draws_after_clear(0x111) == 0);
+    for (int i = 0; i < 100; ++i) dh.record_draw(0x111, 1920, 1080, 1920, 1080);
+    CHECK(dh.should_snapshot_before_clear(0x111, 1));
+    dh.record_clear(0x111, 1920, 1080, 1920, 1080);
+    for (int i = 0; i < 5; ++i) dh.record_draw(0x111, 1920, 1080, 1920, 1080);
+    CHECK(!dh.should_snapshot_before_clear(0x111, 1)); // Viewmodel must NOT overwrite main world snapshot!
+    CHECK(dh.draws_after_clear(0x111) == 5);
 }
 
 void test_ipc_ring() {
+    const std::wstring map_name = L"Local\\DepthRecorderRingTest-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring evt_name = L"Local\\DepthRecorderEventTest-" + std::to_wstring(GetCurrentProcessId());
     dr::IpcRing ring;
-    CHECK(ring.open_or_create(true));
+    CHECK(ring.open_or_create(true, map_name.c_str(), evt_name.c_str()));
     ring.reset_indices();
 
     dr::FrameHeader peeked{};
@@ -89,6 +133,10 @@ void test_ipc_ring() {
         ring.release_pop();
     }
     CHECK(ring.try_peek(peeked) == nullptr);
+    // Guard regression: calling release_pop() when empty (read_idx > write_idx) must self-heal instead of spinning.
+    ring.release_pop();
+    CHECK(ring.try_peek(peeked) == nullptr);
+    CHECK(ring.begin_push(8) != nullptr);
     ring.close();
 }
 
@@ -226,17 +274,17 @@ void test_depth_selection_and_config_atomics() {
     CHECK(out.key == 0xCCC && sel.pinned_key == 0xCCC);
 
     // DetourScope active-call counter round-trip
-    CHECK(dr::active_detours().load() == 0);
+    CHECK(dr::active_detour_count() == 0);
     {
         dr::DetourScope d1;
-        CHECK(dr::active_detours().load() == 1);
+        CHECK(dr::active_detour_count() == 1);
         {
             dr::DetourScope d2;
-            CHECK(dr::active_detours().load() == 2);
+            CHECK(dr::active_detour_count() == 2);
         }
-        CHECK(dr::active_detours().load() == 1);
+        CHECK(dr::active_detour_count() == 1);
     }
-    CHECK(dr::active_detours().load() == 0);
+    CHECK(dr::active_detour_count() == 0);
 
     // Auto depth config: OpenGL sets standard-Z (reversed_z=false) & linearize=true,
     // and dark/bright previews both converge immediately to ~0.5 mid-gray in 1 click.
@@ -299,8 +347,10 @@ void test_depth_selection_and_config_atomics() {
         dr::SharedConfig cfg_cad{};
         cfg_cad.preview_enabled = 1;
         cfg_cad.capture_generation = 1;
+        const std::wstring map_name = L"Local\\DepthRecorderRingTestCad-" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring evt_name = L"Local\\DepthRecorderEventTestCad-" + std::to_wstring(GetCurrentProcessId());
         dr::IpcRing ring;
-        CHECK(ring.open_or_create(true));
+        CHECK(ring.open_or_create(true, map_name.c_str(), evt_name.c_str()));
         ring.reset_indices();
         dr::CaptureCadence cadence{};
         const int64_t freq = dr::qpc_frequency();
@@ -315,6 +365,62 @@ void test_depth_selection_and_config_atomics() {
         const auto d3 = dr::decide_capture(&cfg_cad, ring, true, t0 + freq / 1000, freq, cadence);
         CHECK(d3.capture_now() && d3.is_preview);
         ring.close();
+    }
+
+    // Recording capture pacing: 85 FPS -> 55 FPS averages ~55 FPS without multi-frame lag;
+    // 60 FPS -> 30 FPS stays locked to exact every-2nd-frame cadence.
+    {
+        const int64_t freq = 1'000'000;
+        int64_t next_qpc = 0;
+        int captured = 0;
+        for (int f = 0; f < 85; ++f) {
+            const int64_t now = (static_cast<int64_t>(f) * freq) / 85;
+            if (dr::should_capture_recording_now(now, freq, 55, next_qpc)) ++captured;
+        }
+        CHECK(captured >= 54 && captured <= 56);
+
+        next_qpc = 0;
+        captured = 0;
+        for (int f = 0; f < 60; ++f) {
+            const int64_t now = (static_cast<int64_t>(f) * freq) / 60;
+            if (dr::should_capture_recording_now(now, freq, 30, next_qpc)) ++captured;
+        }
+        CHECK(captured == 30);
+    }
+
+    // Multi-clear & frame-start clear DepthHeuristic invariants
+    {
+        dr::DepthHeuristic h;
+        // Case A: Frame-start bind -> clear -> main world draws (e.g. Source 2 / Deadlock):
+        // bind alone must NOT trigger clear_snap, and prefer_clear_snap must stay false.
+        h.begin_frame(1);
+        h.record_bind(0xD1, 1920, 1080, 1920, 1080);
+        CHECK(!h.should_snapshot_before_clear(0xD1, 1));
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080);
+        h.record_draws(0xD1, 120, 1920, 1080, 1920, 1080);
+        CHECK(!h.prefer_clear_snap(0xD1));
+        CHECK(h.draws_after_clear(0xD1) == 120);
+
+        // Case B: Tiny pre-pass (5 draws) -> clear -> main world (100 draws):
+        // snapshot happens at clear, but Present must prefer live main world over pre-pass snap.
+        h.begin_frame(2);
+        h.record_draws(0xD1, 5, 1920, 1080, 1920, 1080);
+        CHECK(h.should_snapshot_before_clear(0xD1, 1));
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080);
+        h.record_draws(0xD1, 100, 1920, 1080, 1920, 1080);
+        CHECK(!h.prefer_clear_snap(0xD1));
+
+        // Case C: Main world (100 draws) -> clear -> viewmodel (12 draws) -> clear -> UI (3 draws):
+        // first clear snaps world, second clear must NOT overwrite with smaller viewmodel pass,
+        // and Present must prefer the world clear_snap.
+        h.begin_frame(3);
+        h.record_draws(0xD1, 100, 1920, 1080, 1920, 1080);
+        CHECK(h.should_snapshot_before_clear(0xD1, 1));
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080);
+        h.record_draws(0xD1, 12, 1920, 1080, 1920, 1080);
+        CHECK(!h.should_snapshot_before_clear(0xD1, 1));
+        CHECK(h.prefer_clear_snap(0xD1));
+        CHECK(h.draws_after_clear(0xD1) == 12);
     }
 }
 
@@ -450,6 +556,97 @@ void test_encoder(const std::wstring& ffmpeg, const std::filesystem::path& direc
     CHECK(!encoder.last_folder().ends_with(L"_partial"));
     CHECK(std::distance(std::filesystem::directory_iterator(encoder.last_folder()),
                         std::filesystem::directory_iterator()) == 2);
+
+    // ML capture mode: visually-lossless 4:4:4 MKV + bit-exact Zstd byte-shuffled R32_FLOAT DRD + sidecars
+    dr::EncoderSettings ml_settings{};
+    ml_settings.output_dir = directory.wstring();
+    ml_settings.depth_mode = dr::DepthMode::RawFloat32;
+    ml_settings.depth_enabled = true;
+    ml_settings.fps = 30;
+    ml_settings.software_only = true;
+    ml_settings.ml_capture = true;
+    ml_settings.backend_name = "DX11";
+    ml_settings.game_exe = "sample_game.exe";
+
+    CHECK(encoder.prepare(width, height, ml_settings));
+    CHECK(encoder.start(width, height, ml_settings));
+    std::vector<std::vector<float>> expected_depths;
+    for (uint32_t f = 0; f < 5; ++f) {
+        std::vector<float> dframe(pixels);
+        for (uint32_t i = 0; i < pixels; ++i) {
+            color[i * 4 + 0] = static_cast<uint8_t>(20 + f * 40);
+            color[i * 4 + 1] = static_cast<uint8_t>(40 + f * 35);
+            color[i * 4 + 2] = static_cast<uint8_t>(60 + f * 30);
+            color[i * 4 + 3] = 255;
+            dframe[i] = (i < pixels / 4) ? 0.0f : (1e-5f * static_cast<float>(f + 1) + static_cast<float>(i) / 1e6f);
+        }
+        dr::FrameHeader hdr{};
+        hdr.width = width;
+        hdr.height = height;
+        hdr.color_bytes = static_cast<uint32_t>(color.size());
+        hdr.depth_bytes = static_cast<uint32_t>(dframe.size() * sizeof(float));
+        hdr.depth_mode = static_cast<uint32_t>(dr::DepthMode::RawFloat32);
+        hdr.has_depth = 1;
+        hdr.capture_frame_index = 100 + f * 2;
+        hdr.qpc_timestamp = 1000000 + static_cast<int64_t>(f) * 333333;
+        hdr.qpc_freq = 10000000;
+        hdr.depth_src_width = width;
+        hdr.depth_src_height = height;
+        hdr.depth_src_format = 40; // DXGI_FORMAT_D32_FLOAT
+        hdr.clear_depth_value = 0.0f;
+        hdr.capture_flags = dr::kCaptureFlagClearSnapUsed;
+        CHECK(encoder.write_frame_with_meta(hdr, color.data(),
+                                            reinterpret_cast<const uint8_t*>(dframe.data()), f == 2 ? 1u : 0u));
+        expected_depths.push_back(std::move(dframe));
+    }
+    CHECK(encoder.stop());
+    CHECK(!encoder.last_folder().ends_with(L"_partial"));
+    CHECK(std::distance(std::filesystem::directory_iterator(encoder.last_folder()),
+                        std::filesystem::directory_iterator()) == 4);
+
+    // Verify bit-exact Zstd DRD depth round-trip
+    dr::DrdFileHeader drd_hdr{};
+    std::vector<dr::DrdFrameHeader> drd_fhdrs;
+    std::vector<std::vector<float>> drd_frames;
+    CHECK(dr::read_drd_file(encoder.last_depth_path(), drd_hdr, drd_fhdrs, drd_frames));
+    CHECK(drd_hdr.width == width && drd_hdr.height == height && drd_hdr.frame_count == 5);
+    CHECK(drd_frames.size() == 5 && drd_fhdrs.size() == 5);
+    for (size_t f = 0; f < 5; ++f) {
+        CHECK(drd_fhdrs[f].capture_frame_index == 100 + f * 2);
+        CHECK(std::memcmp(drd_frames[f].data(), expected_depths[f].data(), pixels * sizeof(float)) == 0);
+    }
+
+    // Verify clip_meta.json and frames.jsonl
+    {
+        std::ifstream meta_in(encoder.last_meta_path());
+        std::ostringstream ss;
+        ss << meta_in.rdbuf();
+        const std::string meta_txt = ss.str();
+        CHECK(meta_txt.find("\"game_exe\": \"sample_game.exe\"") != std::string::npos);
+        CHECK(meta_txt.find("\"observed_clear_depth\": 0") != std::string::npos);
+        CHECK(meta_txt.find("\"frames_written\": 5") != std::string::npos);
+        CHECK(meta_txt.find("\"frames_dropped\": 1") != std::string::npos);
+        CHECK(meta_txt.find("\"depth_encoding\": \"drd1_f32_byteshuffle_zstd\"") != std::string::npos);
+    }
+    {
+        std::ifstream jsonl_in(encoder.last_frames_jsonl_path());
+        size_t lines = 0;
+        std::string line;
+        while (std::getline(jsonl_in, line)) {
+            if (!line.empty()) ++lines;
+        }
+        CHECK(lines == 5);
+    }
+    // Verify 4:4:4 CRF 8 color MKV decodes cleanly with visually lossless accuracy
+    const auto ml_color = read_frames(ffmpeg, encoder.last_color_path(), directory / L"ml_color.raw");
+    CHECK(ml_color.size() == 5 * pixels * 3);
+    for (uint32_t f = 0; f < 5; ++f) {
+        const size_t base = static_cast<size_t>(f) * pixels * 3;
+        // Input was BGRA (B=20+40f, G=40+35f, R=60+30f) -> decoded RGB24 is (R, G, B)
+        CHECK(std::abs(static_cast<int>(ml_color[base + 0]) - static_cast<int>(60 + f * 30)) <= 3);
+        CHECK(std::abs(static_cast<int>(ml_color[base + 1]) - static_cast<int>(40 + f * 35)) <= 3);
+        CHECK(std::abs(static_cast<int>(ml_color[base + 2]) - static_cast<int>(20 + f * 40)) <= 3);
+    }
 }
 
 } // namespace

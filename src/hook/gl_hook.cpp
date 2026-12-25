@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -38,6 +39,7 @@ constexpr GLenum kGL_DEPTH_COMPONENT24 = 0x81A6;
 constexpr GLenum kGL_CLAMP_TO_EDGE = 0x812F;
 constexpr GLenum kGL_TEXTURE_COMPARE_MODE = 0x884C;
 constexpr GLenum kGL_TEXTURE0 = 0x84C0;
+constexpr GLenum kGL_TEXTURE1 = 0x84C1;
 constexpr GLenum kGL_ACTIVE_TEXTURE = 0x84E0;
 constexpr GLenum kGL_FRAMEBUFFER = 0x8D40;
 constexpr GLenum kGL_READ_FRAMEBUFFER = 0x8CA8;
@@ -198,6 +200,7 @@ struct FboDepthInfo {
 struct DepthProg {
     GLuint prog = 0;
     GLint depth_tex = -1;
+    GLint post_depth_tex = -1;
     GLint mode = -1;
     GLint linearize = -1;
     GLint reversed_z = -1;
@@ -205,6 +208,8 @@ struct DepthProg {
     GLint z_far = -1;
     GLint source_scale = -1;
     GLint source_offset = -1;
+    GLint composite_post_clear = -1;
+    GLint clear_depth = -1;
 };
 
 struct GlState {
@@ -236,6 +241,7 @@ struct GlState {
     uint32_t clear_snap_h = 0;
     uintptr_t clear_snap_key = 0;
     bool clear_snap_valid_this_frame = false;
+    float observed_clear_depth = std::numeric_limits<float>::quiet_NaN();
 
     // 3-slot PBO ring
     GLuint color_pbo[kPboSlots]{};
@@ -369,13 +375,17 @@ void main() {
 
 const char* kDepthConvertFS_2D = R"(#version 330 core
 uniform sampler2D uDepthTex;
+uniform sampler2D uPostDepthTex;
 #define FETCH_DEPTH(coord) texelFetch(uDepthTex, coord, 0).r
+#define FETCH_POST(coord) texelFetch(uPostDepthTex, coord, 0).r
 #define DEPTH_SIZE() textureSize(uDepthTex, 0)
 )";
 
 const char* kDepthConvertFS_MSAA = R"(#version 330 core
 uniform sampler2DMS uDepthTex;
+uniform sampler2DMS uPostDepthTex;
 #define FETCH_DEPTH(coord) texelFetch(uDepthTex, coord, 0).r
+#define FETCH_POST(coord) texelFetch(uPostDepthTex, coord, 0).r
 #define DEPTH_SIZE() textureSize(uDepthTex)
 )";
 
@@ -388,6 +398,8 @@ uniform float uZNear;
 uniform float uZFar;
 uniform vec2 uSourceScale;
 uniform vec2 uSourceOffset;
+uniform int uCompositePostClear;
+uniform float uClearDepth;
 layout(location = 0) out vec4 oColor;
 
 float LinearizeDepth(float d) {
@@ -403,7 +415,36 @@ void main() {
     ivec2 sz = DEPTH_SIZE();
     vec2 uv = clamp(vUV * uSourceScale + uSourceOffset, vec2(0.0), vec2(0.999999));
     ivec2 coord = clamp(ivec2(uv * vec2(sz)), ivec2(0), sz - ivec2(1));
-    float d_raw = clamp(FETCH_DEPTH(coord), 0.0, 1.0);
+    float d_unclamped = FETCH_DEPTH(coord);
+    bool from_post_clear = false;
+    if (uCompositePostClear != 0) {
+        float d_post = FETCH_POST(coord);
+        if (abs(d_post - uClearDepth) > 1e-6) {
+            ivec2 mx = max(sz - ivec2(1), ivec2(0));
+            float c0 = FETCH_POST(ivec2(0, 0));
+            float c1 = FETCH_POST(ivec2(mx.x, 0));
+            float c2 = FETCH_POST(ivec2(0, mx.y));
+            float c3 = FETCH_POST(ivec2(mx.x, mx.y));
+            bool is_fullscreen_flat =
+                (abs(c0 - uClearDepth) > 1e-6) &&
+                (abs(c0 - c1) <= 1e-6) && (abs(c0 - c2) <= 1e-6) && (abs(c0 - c3) <= 1e-6);
+            if (!is_fullscreen_flat) {
+                d_unclamped = d_post;
+                from_post_clear = true;
+            }
+        }
+    }
+    if (uMode == 3) {
+        uint bits = floatBitsToUint(d_unclamped);
+        if (from_post_clear) bits |= 0x80000000u;
+        float r = float( bits        & 0xFFu) / 255.0;
+        float g = float((bits >>  8) & 0xFFu) / 255.0;
+        float b = float((bits >> 16) & 0xFFu) / 255.0;
+        float a = float((bits >> 24) & 0xFFu) / 255.0;
+        oColor = vec4(r, g, b, a);
+        return;
+    }
+    float d_raw = clamp(d_unclamped, 0.0, 1.0);
     if (uMode == 0) {
         float d = (uLinearize != 0) ? LinearizeDepth(d_raw) : d_raw;
         oColor = vec4(d, 0.0, 0.0, 1.0);
@@ -431,6 +472,7 @@ DepthProg build_depth_prog(const char* header) {
     dp.prog = link_program(kFullscreenVS, fs.c_str());
     if (dp.prog) {
         dp.depth_tex = g_gl_fn.GetUniformLocation(dp.prog, "uDepthTex");
+        dp.post_depth_tex = g_gl_fn.GetUniformLocation(dp.prog, "uPostDepthTex");
         dp.mode = g_gl_fn.GetUniformLocation(dp.prog, "uMode");
         dp.linearize = g_gl_fn.GetUniformLocation(dp.prog, "uLinearize");
         dp.reversed_z = g_gl_fn.GetUniformLocation(dp.prog, "uReversedZ");
@@ -438,6 +480,8 @@ DepthProg build_depth_prog(const char* header) {
         dp.z_far = g_gl_fn.GetUniformLocation(dp.prog, "uZFar");
         dp.source_scale = g_gl_fn.GetUniformLocation(dp.prog, "uSourceScale");
         dp.source_offset = g_gl_fn.GetUniformLocation(dp.prog, "uSourceOffset");
+        dp.composite_post_clear = g_gl_fn.GetUniformLocation(dp.prog, "uCompositePostClear");
+        dp.clear_depth = g_gl_fn.GetUniformLocation(dp.prog, "uClearDepth");
     }
     return dp;
 }
@@ -475,6 +519,7 @@ struct GlStateGuard {
     GLint vao = 0;
     GLint active_tex = 0;
     GLint tex2d = 0;
+    GLint tex2d_1 = 0;
     GLint pbo = 0;
     GLint pack_align = 4;
     GLint pack_row_length = 0;
@@ -499,6 +544,9 @@ struct GlStateGuard {
         glGetIntegerv(kGL_ACTIVE_TEXTURE, &active_tex);
         g_gl_fn.ActiveTexture(kGL_TEXTURE0);
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d);
+        g_gl_fn.ActiveTexture(kGL_TEXTURE1);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex2d_1);
+        g_gl_fn.ActiveTexture(kGL_TEXTURE0);
         glGetIntegerv(kGL_PIXEL_PACK_BUFFER_BINDING, &pbo);
         glGetIntegerv(GL_PACK_ALIGNMENT, &pack_align);
         glGetIntegerv(kGL_PACK_ROW_LENGTH, &pack_row_length);
@@ -523,6 +571,8 @@ struct GlStateGuard {
         g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, static_cast<GLuint>(read_fbo));
         g_gl_fn.UseProgram(static_cast<GLuint>(prog));
         g_gl_fn.BindVertexArray(static_cast<GLuint>(vao));
+        g_gl_fn.ActiveTexture(kGL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex2d_1));
         g_gl_fn.ActiveTexture(kGL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(tex2d));
         g_gl_fn.ActiveTexture(static_cast<GLenum>(active_tex));
@@ -771,15 +821,40 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
     const uint32_t mode = cfg ? static_cast<uint32_t>(cfg->depth_mode) : static_cast<uint32_t>(DepthMode::Rgb24Lossless);
     bool captured_depth = false;
     uint32_t depth_bpp = 0;
+    uint32_t depth_src_w = 0, depth_src_h = 0;
+    uint32_t capture_flags = kCaptureFlagNone;
 
     DepthCandidate cand{};
     const bool has_cand = select_depth_candidate(g_gl.heuristic.ranked_candidates(), cfg, g_gl.depth_sel, cand);
 
     if (want_depth && has_cand && g_gl.depth_conv_fbo) {
         GLuint depth_tex = 0;
+        GLuint post_tex = 0;
         bool multisampled = false;
-        if (g_gl.clear_snap_valid_this_frame && g_gl.clear_snap_key == cand.key && g_gl.clear_snap_tex) {
+        bool using_clear_snap = false;
+        depth_src_w = cand.width;
+        depth_src_h = cand.height;
+        if (cand.width != g_gl.width || cand.height != g_gl.height) capture_flags |= kCaptureFlagResMismatch;
+        if (g_gl.clear_snap_valid_this_frame && g_gl.clear_snap_key == cand.key &&
+            g_gl.clear_snap_tex && g_gl.heuristic.prefer_clear_snap(cand.key)) {
             depth_tex = g_gl.clear_snap_tex;
+            using_clear_snap = true;
+            capture_flags |= kCaptureFlagClearSnapUsed;
+            if (g_gl.heuristic.draws_after_clear(cand.key) > 0 && std::isfinite(g_gl.observed_clear_depth)) {
+                if (cand.key == kDefaultFboDepthKey) {
+                    g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, 0);
+                    glBindTexture(GL_TEXTURE_2D, g_gl.default_depth_tex);
+                    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0,
+                                        static_cast<GLsizei>(g_gl.width), static_cast<GLsizei>(g_gl.height));
+                    post_tex = g_gl.default_depth_tex;
+                } else {
+                    bool post_msaa = false;
+                    for (const auto& [fbo_id, info] : g_gl.fbo_depths) {
+                        if (info.tex == static_cast<GLuint>(cand.key)) { post_msaa = info.multisampled; break; }
+                    }
+                    if (!post_msaa) post_tex = static_cast<GLuint>(cand.key);
+                }
+            }
         } else if (cand.key == kDefaultFboDepthKey) {
             g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, 0);
             glBindTexture(GL_TEXTURE_2D, g_gl.default_depth_tex);
@@ -795,6 +870,7 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
                 }
             }
         }
+        if (multisampled) capture_flags |= kCaptureFlagMsaaDepth;
 
         const DepthProg& dp = (multisampled && g_gl.depth_msaa.prog) ? g_gl.depth_msaa : g_gl.depth_2d;
         if (depth_tex != 0 && dp.prog) {
@@ -816,13 +892,27 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 }
+                const bool composite_post = using_clear_snap && (post_tex != 0) && !multisampled;
+                const GLuint bound_post = composite_post ? post_tex : depth_tex;
+                g_gl_fn.ActiveTexture(kGL_TEXTURE1);
+                glBindTexture(tex_target, bound_post);
+                GLint prev_post_cmp = GL_NONE, prev_post_min = GL_NEAREST, prev_post_mag = GL_NEAREST;
+                if (composite_post && post_tex != depth_tex) {
+                    glGetTexParameteriv(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, &prev_post_cmp);
+                    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &prev_post_min);
+                    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &prev_post_mag);
+                    glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, GL_NONE);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+                }
                 glViewport(0, 0, static_cast<GLsizei>(g_gl.width), static_cast<GLsizei>(g_gl.height));
                 glDisable(GL_SCISSOR_TEST);
                 glDisable(GL_DEPTH_TEST);
                 glDisable(GL_CULL_FACE);
                 glDisable(GL_BLEND);
 
-                const auto p = make_depth_convert_params(g_gl.width, g_gl.height, cand.width, cand.height, mode, cfg, &cand.region);
+                const auto p = make_depth_convert_params(g_gl.width, g_gl.height, cand.width, cand.height, mode, cfg, &cand.region,
+                                                         composite_post, g_gl.observed_clear_depth);
                 const float uv_scale_x = cand.width ? (p.source_scale_x * static_cast<float>(g_gl.width) / static_cast<float>(cand.width)) : 1.0f;
                 const float uv_scale_y = cand.height ? (p.source_scale_y * static_cast<float>(g_gl.height) / static_cast<float>(cand.height)) : 1.0f;
                 const float uv_off_x = cand.width ? (p.source_left / static_cast<float>(cand.width)) : 0.0f;
@@ -830,6 +920,7 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
 
                 g_gl_fn.UseProgram(dp.prog);
                 g_gl_fn.Uniform1i(dp.depth_tex, 0);
+                if (dp.post_depth_tex >= 0) g_gl_fn.Uniform1i(dp.post_depth_tex, 1);
                 g_gl_fn.Uniform1i(dp.mode, static_cast<GLint>(mode));
                 g_gl_fn.Uniform1i(dp.linearize, static_cast<GLint>(p.linearize));
                 g_gl_fn.Uniform1i(dp.reversed_z, static_cast<GLint>(p.reversed_z));
@@ -837,11 +928,20 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
                 g_gl_fn.Uniform1f(dp.z_far, p.z_far);
                 g_gl_fn.Uniform2f(dp.source_scale, uv_scale_x, uv_scale_y);
                 g_gl_fn.Uniform2f(dp.source_offset, uv_off_x, uv_off_y);
+                if (dp.composite_post_clear >= 0) g_gl_fn.Uniform1i(dp.composite_post_clear, static_cast<GLint>(p.composite_post_clear));
+                if (dp.clear_depth >= 0) g_gl_fn.Uniform1f(dp.clear_depth, p.clear_depth);
 
                 g_gl_fn.BindVertexArray(g_gl.dummy_vao);
                 glDrawArrays(GL_TRIANGLES, 0, 3);
 
+                if (composite_post && post_tex != depth_tex) {
+                    g_gl_fn.ActiveTexture(kGL_TEXTURE1);
+                    glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, prev_post_cmp);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, prev_post_min);
+                    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, prev_post_mag);
+                }
                 if (!multisampled) {
+                    g_gl_fn.ActiveTexture(kGL_TEXTURE0);
                     glTexParameteri(GL_TEXTURE_2D, kGL_TEXTURE_COMPARE_MODE, prev_cmp);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, prev_min);
                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, prev_mag);
@@ -865,10 +965,12 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
     if (want_depth && !captured_depth) return;
     const bool capture_color = !preview_only || (cfg->preview_pair_generation != generation);
     if (capture_color) {
+        // Bind default framebuffer (FBO 0) BEFORE querying GL_DOUBLEBUFFER; querying while
+        // depth_conv_fbo is bound returns GL_FALSE and wrongly selects GL_FRONT (1 frame stale + overlay).
+        g_gl_fn.BindFramebuffer(kGL_DRAW_FRAMEBUFFER, 0);
+        g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, 0);
         GLboolean dbl = GL_FALSE;
         glGetBooleanv(GL_DOUBLEBUFFER, &dbl);
-
-        g_gl_fn.BindFramebuffer(kGL_READ_FRAMEBUFFER, 0);
         glReadBuffer(dbl ? GL_BACK : GL_FRONT);
         glPixelStorei(GL_PACK_ALIGNMENT, 1);
         glPixelStorei(kGL_PACK_ROW_LENGTH, 0);
@@ -887,7 +989,9 @@ void capture_frame(SharedConfig* cfg, uint32_t write_slot, int64_t now_qpc, bool
     g_gl.slot_fence[write_slot] = g_gl_fn.FenceSync(kGL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     if (g_gl.slot_fence[write_slot]) {
         g_gl.slots.mark_queued(write_slot, now_qpc, generation, preview_only, mode,
-                               capture_color, captured_depth, depth_bpp, false);
+                               capture_color, captured_depth, depth_bpp, false,
+                               g_gl.frame_idx, depth_src_w, depth_src_h, 0,
+                               g_gl.observed_clear_depth, capture_flags);
     }
 }
 
@@ -897,17 +1001,13 @@ void flush_pending_draws_locked() {
         return;
     }
     if (g_gl.current_draw_fbo == 0) {
-        for (uint32_t i = 0; i < count; ++i) {
-            g_gl.heuristic.record_draw(kDefaultFboDepthKey, g_gl.width, g_gl.height, g_gl.width, g_gl.height);
-        }
+        g_gl.heuristic.record_draws(kDefaultFboDepthKey, count, g_gl.width, g_gl.height, g_gl.width, g_gl.height);
         g_gl.heuristic.set_region(kDefaultFboDepthKey, g_gl.render_region);
     } else {
         auto it = g_gl.fbo_depths.find(g_gl.current_draw_fbo);
         if (it != g_gl.fbo_depths.end() && it->second.tex != 0) {
             const uintptr_t key = static_cast<uintptr_t>(it->second.tex);
-            for (uint32_t i = 0; i < count; ++i) {
-                g_gl.heuristic.record_draw(key, it->second.width, it->second.height, g_gl.width, g_gl.height);
-            }
+            g_gl.heuristic.record_draws(key, count, it->second.width, it->second.height, g_gl.width, g_gl.height);
             g_gl.heuristic.set_region(key, g_gl.render_region);
         }
     }
@@ -1073,11 +1173,13 @@ void APIENTRY hkGlClear(GLbitfield mask) {
             if (want_depth) {
                 const auto ranked = g_gl.heuristic.ranked_candidates();
                 const uint64_t target_key = active_depth_key_for_clear(ranked, g_gl.depth_sel);
-                bool has_enough_draws = false;
-                for (const auto& c : ranked) {
-                    if (c.key == target_key) { has_enough_draws = (c.draw_calls >= 5); break; }
+                if (target_key == key || target_key == 0) {
+                    GLfloat clear_d = 1.0f;
+                    glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clear_d);
+                    g_gl.observed_clear_depth = clear_d;
+                    write_observed_clear_depth(cfg, clear_d);
                 }
-                if (target_key == key && has_enough_draws && g_gl_fn.loaded) {
+                if (target_key == key && g_gl.heuristic.should_snapshot_before_clear(key, 1) && g_gl_fn.loaded) {
                     GlInternalScope internal_scope;
                     if (g_gl.clear_snap_tex && (g_gl.clear_snap_w != w || g_gl.clear_snap_h != h)) {
                         glDeleteTextures(1, &g_gl.clear_snap_tex);

@@ -61,7 +61,17 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             auto* cfg = app.config_view.get();
             if (m == L"gray8") cfg->depth_mode = static_cast<LONG>(dr::DepthMode::Gray8);
             else if (m == L"color_phase") cfg->depth_mode = static_cast<LONG>(dr::DepthMode::ColorPhase);
-            else cfg->depth_mode = static_cast<LONG>(dr::DepthMode::Rgb24Lossless);
+            else if (m == L"raw_float32" || m == L"ml") {
+                cfg->depth_mode = static_cast<LONG>(dr::DepthMode::RawFloat32);
+                app.ml_capture = true;
+                cfg->ml_capture_mode = 1;
+            } else cfg->depth_mode = static_cast<LONG>(dr::DepthMode::Rgb24Lossless);
+        } else if (arg == L"--ml-capture") {
+            app.ml_capture = true;
+            app.config_view.get()->depth_mode = static_cast<LONG>(dr::DepthMode::RawFloat32);
+            app.config_view.get()->ml_capture_mode = 1;
+        } else if (arg == L"--game" && i + 1 < argc) {
+            app.game_name_override = dr::wide_to_utf8(argv[++i]);
         } else if (arg == L"--discard") {
             app.discard_output = true;
         } else if (arg == L"--software-encoder") {
@@ -174,7 +184,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             CloseHandle(proc);
         }
         return (app.recording.status == dr::RecordingStatus::Saved &&
-                (app.drop_dead_frames || app.written_pairs >= cli_frames)) ? 0 : 3;
+                (app.drop_dead_frames || app.ml_capture || app.written_pairs >= cli_frames)) ? 0 : 3;
     }
 
     std::thread consumer(dr::ring_consumer_loop, std::ref(app), std::ref(inbox));

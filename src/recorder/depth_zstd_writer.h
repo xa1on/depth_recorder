@@ -1,0 +1,308 @@
+#pragma once
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#include <windows.h>
+#include <zstd.h>
+
+namespace dr {
+
+inline constexpr uint32_t kDrdVersion = 1;
+inline constexpr uint32_t kDrdPixelFormatFloat32Le = 1;
+inline constexpr uint32_t kDrdCompressionZstdByteShuffle = 1;
+
+#pragma pack(push, 1)
+struct DrdFileHeader {
+    char     magic[4] = {'D', 'R', 'D', '1'};
+    uint32_t version = kDrdVersion;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t pixel_format = kDrdPixelFormatFloat32Le;
+    uint32_t compression = kDrdCompressionZstdByteShuffle;
+    uint32_t frame_count = 0;
+    uint32_t reserved = 0;
+};
+
+struct DrdFrameHeader {
+    uint64_t capture_frame_index = 0;
+    int64_t  qpc_timestamp = 0;
+    uint32_t compressed_bytes = 0;
+    uint32_t uncompressed_bytes = 0;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(DrdFileHeader) == 32);
+static_assert(sizeof(DrdFrameHeader) == 24);
+
+inline void byte_shuffle_4(const uint8_t* src, uint8_t* dst, size_t pixel_count) {
+    uint8_t* p0 = dst;
+    uint8_t* p1 = dst + pixel_count;
+    uint8_t* p2 = dst + pixel_count * 2;
+    uint8_t* p3 = dst + pixel_count * 3;
+    const auto* src32 = reinterpret_cast<const uint32_t*>(src);
+    size_t i = 0;
+    for (; i + 4 <= pixel_count; i += 4) {
+        const uint32_t v0 = src32[i + 0];
+        const uint32_t v1 = src32[i + 1];
+        const uint32_t v2 = src32[i + 2];
+        const uint32_t v3 = src32[i + 3];
+        p0[i + 0] = static_cast<uint8_t>(v0);
+        p0[i + 1] = static_cast<uint8_t>(v1);
+        p0[i + 2] = static_cast<uint8_t>(v2);
+        p0[i + 3] = static_cast<uint8_t>(v3);
+        p1[i + 0] = static_cast<uint8_t>(v0 >> 8);
+        p1[i + 1] = static_cast<uint8_t>(v1 >> 8);
+        p1[i + 2] = static_cast<uint8_t>(v2 >> 8);
+        p1[i + 3] = static_cast<uint8_t>(v3 >> 8);
+        p2[i + 0] = static_cast<uint8_t>(v0 >> 16);
+        p2[i + 1] = static_cast<uint8_t>(v1 >> 16);
+        p2[i + 2] = static_cast<uint8_t>(v2 >> 16);
+        p2[i + 3] = static_cast<uint8_t>(v3 >> 16);
+        p3[i + 0] = static_cast<uint8_t>(v0 >> 24);
+        p3[i + 1] = static_cast<uint8_t>(v1 >> 24);
+        p3[i + 2] = static_cast<uint8_t>(v2 >> 24);
+        p3[i + 3] = static_cast<uint8_t>(v3 >> 24);
+    }
+    for (; i < pixel_count; ++i) {
+        const uint32_t v = src32[i];
+        p0[i] = static_cast<uint8_t>(v);
+        p1[i] = static_cast<uint8_t>(v >> 8);
+        p2[i] = static_cast<uint8_t>(v >> 16);
+        p3[i] = static_cast<uint8_t>(v >> 24);
+    }
+}
+
+inline void byte_unshuffle_4(const uint8_t* src, uint8_t* dst, size_t pixel_count) {
+    const uint8_t* p0 = src;
+    const uint8_t* p1 = src + pixel_count;
+    const uint8_t* p2 = src + pixel_count * 2;
+    const uint8_t* p3 = src + pixel_count * 3;
+    for (size_t i = 0; i < pixel_count; ++i) {
+        const size_t d = i * 4;
+        dst[d + 0] = p0[i];
+        dst[d + 1] = p1[i];
+        dst[d + 2] = p2[i];
+        dst[d + 3] = p3[i];
+    }
+}
+
+class ZstdDepthWriter {
+public:
+    ~ZstdDepthWriter() { close(); }
+
+    bool open(const std::wstring& path, uint32_t width, uint32_t height, int level = 1) {
+        close();
+        if (!width || !height) return false;
+
+        file_buf_.resize(4 * 1024 * 1024);
+        file_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
+        file_.open(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+        if (!file_.is_open()) return false;
+
+        cctx_ = ZSTD_createCCtx();
+        if (!cctx_) {
+            file_.close();
+            return false;
+        }
+        // ponytail: nbWorkers=0 runs Zstd single-threaded on our dedicated async worker_ thread
+        // (~134 FPS at 1080p, ~75 FPS at 1440p) to leave 4 CPU cores free for CPU-bound 300+ FPS games.
+        // Upgrade to nbWorkers=2 if targeting 4K60 depth capture.
+        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, level);
+        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_nbWorkers, 0);
+
+        width_ = width;
+        height_ = height;
+        pixels_ = static_cast<size_t>(width) * height;
+        frame_bytes_ = pixels_ * 4;
+        frame_count_ = 0;
+        stopping_ = false;
+        worker_failed_ = false;
+
+        shuffle_buf_.resize(frame_bytes_);
+        compress_buf_.resize(ZSTD_compressBound(frame_bytes_));
+        pending_.clear();
+        free_bufs_.clear();
+        for (size_t i = 0; i < kMaxQueued; ++i) {
+            free_bufs_.emplace_back(frame_bytes_);
+        }
+
+        DrdFileHeader hdr{};
+        hdr.width = width;
+        hdr.height = height;
+        file_.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+        if (!file_.good()) {
+            close();
+            return false;
+        }
+
+        worker_ = std::thread(&ZstdDepthWriter::worker_loop, this);
+        return true;
+    }
+
+    bool write_frame(const uint8_t* raw_float32_bytes, uint32_t byte_count,
+                     uint64_t capture_frame_index, int64_t qpc_timestamp) {
+        if (!file_.is_open() || !cctx_ || !raw_float32_bytes || byte_count != frame_bytes_) return false;
+        std::vector<uint8_t> buf;
+        {
+            std::unique_lock lock(queue_mutex_);
+            queue_cv_.wait(lock, [&] { return !free_bufs_.empty() || worker_failed_ || stopping_; });
+            if (worker_failed_ || stopping_) return false;
+            buf = std::move(free_bufs_.back());
+            free_bufs_.pop_back();
+        }
+        std::memcpy(buf.data(), raw_float32_bytes, frame_bytes_);
+        {
+            std::lock_guard lock(queue_mutex_);
+            if (worker_failed_ || stopping_) {
+                free_bufs_.push_back(std::move(buf));
+                return false;
+            }
+            pending_.push_back({std::move(buf), capture_frame_index, qpc_timestamp});
+        }
+        queue_cv_.notify_one();
+        return true;
+    }
+
+    bool close() {
+        if (worker_.joinable()) {
+            {
+                std::lock_guard lock(queue_mutex_);
+                stopping_ = true;
+            }
+            queue_cv_.notify_all();
+            worker_.join();
+        }
+        bool ok = !worker_failed_;
+        if (file_.is_open()) {
+            if (file_.good()) {
+                file_.seekp(offsetof(DrdFileHeader, frame_count), std::ios::beg);
+                file_.write(reinterpret_cast<const char*>(&frame_count_), sizeof(frame_count_));
+            }
+            file_.flush();
+            ok = ok && file_.good();
+            file_.close();
+        }
+        if (cctx_) {
+            ZSTD_freeCCtx(cctx_);
+            cctx_ = nullptr;
+        }
+        pending_.clear();
+        free_bufs_.clear();
+        return ok;
+    }
+
+    bool is_open() const { return file_.is_open(); }
+    uint32_t frames_written() const { return frame_count_; }
+
+private:
+    static constexpr size_t kMaxQueued = 4;
+
+    struct QueuedFrame {
+        std::vector<uint8_t> raw;
+        uint64_t capture_frame_index = 0;
+        int64_t qpc_timestamp = 0;
+    };
+
+    void worker_loop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        while (true) {
+            QueuedFrame job;
+            {
+                std::unique_lock lock(queue_mutex_);
+                queue_cv_.wait(lock, [&] { return !pending_.empty() || stopping_; });
+                if (pending_.empty()) break;
+                job = std::move(pending_.front());
+                pending_.pop_front();
+            }
+
+            bool ok = false;
+            if (!worker_failed_) {
+                byte_shuffle_4(job.raw.data(), shuffle_buf_.data(), pixels_);
+                const size_t csize = ZSTD_compress2(cctx_, compress_buf_.data(), compress_buf_.size(),
+                                                    shuffle_buf_.data(), frame_bytes_);
+                if (!ZSTD_isError(csize)) {
+                    DrdFrameHeader fhdr{};
+                    fhdr.capture_frame_index = job.capture_frame_index;
+                    fhdr.qpc_timestamp = job.qpc_timestamp;
+                    fhdr.compressed_bytes = static_cast<uint32_t>(csize);
+                    fhdr.uncompressed_bytes = static_cast<uint32_t>(frame_bytes_);
+                    file_.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
+                    file_.write(reinterpret_cast<const char*>(compress_buf_.data()), static_cast<std::streamsize>(csize));
+                    ok = file_.good();
+                    if (ok) ++frame_count_;
+                }
+            }
+
+            {
+                std::lock_guard lock(queue_mutex_);
+                if (!ok) worker_failed_ = true;
+                free_bufs_.push_back(std::move(job.raw));
+            }
+            queue_cv_.notify_all();
+        }
+    }
+
+    std::vector<char> file_buf_;
+    std::ofstream file_;
+    ZSTD_CCtx* cctx_ = nullptr;
+    uint32_t width_ = 0;
+    uint32_t height_ = 0;
+    size_t pixels_ = 0;
+    size_t frame_bytes_ = 0;
+    uint32_t frame_count_ = 0;
+    std::vector<uint8_t> shuffle_buf_;
+    std::vector<uint8_t> compress_buf_;
+
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::deque<QueuedFrame> pending_;
+    std::vector<std::vector<uint8_t>> free_bufs_;
+    bool stopping_ = false;
+    bool worker_failed_ = false;
+    std::thread worker_;
+};
+
+// Minimal reader used by self-check tests and offline verification.
+inline bool read_drd_file(const std::filesystem::path& path, DrdFileHeader& out_header,
+                          std::vector<DrdFrameHeader>& out_frame_headers,
+                          std::vector<std::vector<float>>& out_frames) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in.is_open()) return false;
+    in.read(reinterpret_cast<char*>(&out_header), sizeof(out_header));
+    if (!in.good() || std::memcmp(out_header.magic, "DRD1", 4) != 0 ||
+        out_header.version != kDrdVersion || out_header.pixel_format != kDrdPixelFormatFloat32Le ||
+        out_header.compression != kDrdCompressionZstdByteShuffle) {
+        return false;
+    }
+    const size_t pixels = static_cast<size_t>(out_header.width) * out_header.height;
+    const size_t frame_bytes = pixels * 4;
+    std::vector<uint8_t> comp, shuffled(frame_bytes);
+    out_frame_headers.clear();
+    out_frames.clear();
+    while (true) {
+        DrdFrameHeader fhdr{};
+        in.read(reinterpret_cast<char*>(&fhdr), sizeof(fhdr));
+        if (in.eof()) break;
+        if (!in.good() || fhdr.uncompressed_bytes != frame_bytes) return false;
+        comp.resize(fhdr.compressed_bytes);
+        in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(fhdr.compressed_bytes));
+        if (!in.good()) return false;
+        const size_t dsize = ZSTD_decompress(shuffled.data(), shuffled.size(), comp.data(), comp.size());
+        if (ZSTD_isError(dsize) || dsize != frame_bytes) return false;
+        std::vector<float> frame(pixels);
+        byte_unshuffle_4(shuffled.data(), reinterpret_cast<uint8_t*>(frame.data()), pixels);
+        out_frame_headers.push_back(fhdr);
+        out_frames.push_back(std::move(frame));
+    }
+    return true;
+}
+
+} // namespace dr

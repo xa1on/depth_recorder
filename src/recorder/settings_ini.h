@@ -30,8 +30,9 @@ inline void load_settings_ini(RecorderAppState& app, SharedConfig* cfg) {
     app.hotkey_record_mod = static_cast<UINT>(GetPrivateProfileIntW(L"Settings", L"RecordHotkeyMod", 0, ini.c_str()));
 
     if (cfg) {
-        const UINT dm = std::min<UINT>(GetPrivateProfileIntW(L"Settings", L"DepthMode", 0, ini.c_str()), 2);
+        const UINT dm = std::min<UINT>(GetPrivateProfileIntW(L"Settings", L"DepthMode", 0, ini.c_str()), 3);
         InterlockedExchange(&cfg->depth_mode, static_cast<LONG>(dm));
+        InterlockedExchange(&cfg->ml_capture_mode, dm == static_cast<UINT>(DepthMode::RawFloat32) ? 1 : 0);
         InterlockedExchange(&cfg->depth_enabled, GetPrivateProfileIntW(L"Settings", L"DepthEnabled", 1, ini.c_str()) ? 1 : 0);
         InterlockedExchange(&cfg->overlay_enabled, GetPrivateProfileIntW(L"Settings", L"OverlayEnabled", 0, ini.c_str()) ? 1 : 0);
         const UINT oc = std::min<UINT>(GetPrivateProfileIntW(L"Settings", L"OverlayCorner", 0, ini.c_str()), 3);

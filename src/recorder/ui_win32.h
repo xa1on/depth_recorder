@@ -37,6 +37,8 @@ struct RecorderAppState {
     std::wstring extra_ffmpeg_flags;
     uint32_t recording_fps = 60;
     bool drop_dead_frames = false;
+    bool ml_capture = false;
+    std::string game_name_override;
     std::atomic<uint32_t> h264_quality{85};
     UINT hotkey_record_vk = VK_F9;
     UINT hotkey_record_mod = 0;

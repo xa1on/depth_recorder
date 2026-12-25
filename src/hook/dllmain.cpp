@@ -92,7 +92,7 @@ DWORD WINAPI init_thread(LPVOID) {
             // Never unmap the DLL while any thread is still inside a detour. Wait until fully quiesced,
             // waking periodically so process termination exits promptly.
             while (!g_detaching.load(std::memory_order_acquire) &&
-                   dr::active_detours().load(std::memory_order_acquire) > 0) {
+                   dr::active_detour_count() > 0) {
                 Sleep(10);
             }
             if (g_detaching.load(std::memory_order_acquire)) return 0;

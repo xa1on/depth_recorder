@@ -41,6 +41,7 @@ enum class DepthMode : uint32_t {
     Gray8 = 0,
     ColorPhase = 1,
     Rgb24Lossless = 2,
+    RawFloat32 = 3,
 };
 
 enum class OverlayCorner : uint32_t {
@@ -50,10 +51,10 @@ enum class OverlayCorner : uint32_t {
     BottomRight = 3,
 };
 
-inline constexpr uint32_t kConfigVersion = 5;
-inline constexpr wchar_t kConfigMappingName[] = L"Local\\DepthRecorderConfigV5";
-inline constexpr wchar_t kRingMappingName[]   = L"Local\\DepthRecorderRingV5";
-inline constexpr wchar_t kFrameEventName[]    = L"Local\\DepthRecorderFrameEventV5";
+inline constexpr uint32_t kConfigVersion = 6;
+inline constexpr wchar_t kConfigMappingName[] = L"Local\\DepthRecorderConfigV6";
+inline constexpr wchar_t kRingMappingName[]   = L"Local\\DepthRecorderRingV6";
+inline constexpr wchar_t kFrameEventName[]    = L"Local\\DepthRecorderFrameEventV6";
 inline constexpr uint32_t kMaxSwapchains      = 8;
 inline constexpr uint32_t kLogRingSize        = 32;
 
@@ -81,12 +82,14 @@ struct SharedConfig {
     volatile LONG recording = 0;
     volatile LONG depth_enabled = 1;
     volatile LONG depth_mode = static_cast<LONG>(DepthMode::Gray8);
+    volatile LONG ml_capture_mode = 0;
 
     // Linearization (used for Gray8 / ColorPhase)
     volatile LONG linearize = 1;
     volatile LONG reversed_z = 1;
     volatile LONG z_near_bits = 0x3DCCCCCD; // 0.1f
     volatile LONG z_far_bits = 0x43FA0000;  // 500.0f
+    volatile LONG observed_clear_depth_bits = 0x7FC00000; // quiet NaN when unobserved
 
     // In-game FPS overlay
     volatile LONG overlay_enabled = 0;
@@ -144,6 +147,17 @@ inline void write_z_near(SharedConfig* cfg, float v) {
 inline void write_z_far(SharedConfig* cfg, float v) {
     if (!cfg) return;
     InterlockedExchange(&cfg->z_far_bits, static_cast<LONG>(std::bit_cast<uint32_t>(v)));
+}
+
+inline float read_observed_clear_depth(const SharedConfig* cfg) {
+    if (!cfg) return std::bit_cast<float>(0x7FC00000u);
+    const LONG bits = InterlockedCompareExchange(const_cast<volatile LONG*>(&cfg->observed_clear_depth_bits), 0, 0);
+    return std::bit_cast<float>(static_cast<uint32_t>(bits));
+}
+
+inline void write_observed_clear_depth(SharedConfig* cfg, float v) {
+    if (!cfg) return;
+    InterlockedExchange(&cfg->observed_clear_depth_bits, static_cast<LONG>(std::bit_cast<uint32_t>(v)));
 }
 
 inline void log_push(SharedConfig* cfg, const char* tag, const char* fmt, ...) {

@@ -267,8 +267,9 @@ void sync_ui_to_config(UiContext* ctx) {
     if (new_fps) InterlockedExchange(&cfg->target_rec_fps, static_cast<LONG>(new_fps));
 
     const LRESULT mode_idx = SendMessageW(GetDlgItem(ctx->hwnd, IDC_MODE_COMBO), CB_GETCURSEL, 0, 0);
-    if (mode_idx >= 0 && mode_idx <= 2) {
+    if (mode_idx >= 0 && mode_idx <= 3) {
         InterlockedExchange(&cfg->depth_mode, static_cast<LONG>(mode_idx));
+        InterlockedExchange(&cfg->ml_capture_mode, mode_idx == static_cast<LRESULT>(DepthMode::RawFloat32) ? 1 : 0);
     }
     const bool depth_en = (IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DEPTH) == BST_CHECKED);
     const bool prev_en = (IsDlgButtonChecked(ctx->hwnd, IDC_CHK_PREVIEW) == BST_CHECKED);
@@ -590,6 +591,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Gray8 (H.264 MP4)"));
             SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ColorPhase (H.264 MP4, Lossy-Safe)"));
             SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RGB24 Lossless (UtVideo MKV, 16.7M)"));
+            SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Raw Float32 ML (Zstd DRD + 4:4:4 MKV)"));
             SendMessageW(mode_cb, CB_SETCURSEL, cfg ? cfg->depth_mode : 0, 0);
 
             HWND c_vk = set(L"BUTTON", L"Vulkan Implicit Layer (Attach)", BS_AUTOCHECKBOX | WS_TABSTOP, 392, 46, 222, 22, IDC_CHK_VK_LAYER);

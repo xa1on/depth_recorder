@@ -1,6 +1,7 @@
 #pragma once
 #include "hook_common.h"
 #include <cstdint>
+#include <limits>
 
 namespace dr {
 
@@ -14,6 +15,12 @@ struct CaptureSlotMeta {
     uint32_t depth_bpp = 4;
     int64_t qpc = 0;
     LONG generation = -1;
+    uint64_t capture_frame_idx = 0;
+    uint32_t depth_src_w = 0;
+    uint32_t depth_src_h = 0;
+    uint32_t depth_src_fmt = 0;
+    float clear_depth = std::numeric_limits<float>::quiet_NaN();
+    uint32_t capture_flags = 0;
 };
 
 template <uint32_t kSlots>
@@ -45,8 +52,12 @@ struct CaptureSlotTracker {
     }
 
     void mark_queued(uint32_t slot, int64_t qpc, LONG generation, bool preview_only,
-                     uint32_t mode, bool has_color, bool has_depth, uint32_t depth_bpp, bool color_is_rgba) {
-        slots[slot] = {true, has_color, has_depth, preview_only, color_is_rgba, mode, depth_bpp, qpc, generation};
+                     uint32_t mode, bool has_color, bool has_depth, uint32_t depth_bpp, bool color_is_rgba,
+                     uint64_t capture_frame_idx = 0, uint32_t depth_src_w = 0, uint32_t depth_src_h = 0,
+                     uint32_t depth_src_fmt = 0, float clear_depth = std::numeric_limits<float>::quiet_NaN(),
+                     uint32_t capture_flags = 0) {
+        slots[slot] = {true, has_color, has_depth, preview_only, color_is_rgba, mode, depth_bpp, qpc, generation,
+                       capture_frame_idx, depth_src_w, depth_src_h, depth_src_fmt, clear_depth, capture_flags};
     }
 
     // Publishes a completed slot directly into IpcRing. Only clears pending if ring push succeeds or slot is invalid.
@@ -72,7 +83,10 @@ struct CaptureSlotTracker {
         const uint32_t color_bytes = static_cast<uint32_t>(color_bytes_u64);
         const uint32_t depth_bytes = static_cast<uint32_t>(depth_bytes_u64);
         uint8_t* dst = ring.begin_push(color_bytes + depth_bytes);
-        if (!dst) return false;
+        if (!dst) {
+            if (cfg && !s.preview_only) InterlockedIncrement(&cfg->dropped_frames);
+            return false;
+        }
 
         if (s.has_color && !copy_color(dst)) return false;
         if (s.has_depth && !copy_depth(dst + color_bytes)) return false;
@@ -91,6 +105,12 @@ struct CaptureSlotTracker {
         hdr.is_preview_only = s.preview_only ? 1 : 0;
         hdr.capture_generation = s.generation;
         hdr.producer_pid = GetCurrentProcessId();
+        hdr.capture_frame_index = s.capture_frame_idx;
+        hdr.depth_src_width = s.depth_src_w ? s.depth_src_w : w;
+        hdr.depth_src_height = s.depth_src_h ? s.depth_src_h : h;
+        hdr.depth_src_format = s.depth_src_fmt;
+        hdr.clear_depth_value = s.clear_depth;
+        hdr.capture_flags = s.capture_flags;
         publish_frame(ring, cfg, hdr);
         s.pending = false;
         return true;

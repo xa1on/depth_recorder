@@ -1,7 +1,9 @@
 #pragma once
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dr {
@@ -59,6 +61,63 @@ inline void encode_rgb24(float d, uint8_t& r, uint8_t& g, uint8_t& b) {
 inline float decode_rgb24(uint8_t r, uint8_t g, uint8_t b) {
     const uint32_t u24 = (static_cast<uint32_t>(r) << 16) | (static_cast<uint32_t>(g) << 8) | static_cast<uint32_t>(b);
     return static_cast<float>(static_cast<double>(u24) / 16777215.0);
+}
+
+// Mode 3: Bit-exact IEEE-754 float32 packed little-endian into RGBA8 bytes.
+inline void encode_raw_float32_rgba8(float d, uint8_t& r, uint8_t& g, uint8_t& b, uint8_t& a) {
+    const uint32_t bits = std::bit_cast<uint32_t>(d);
+    r = static_cast<uint8_t>(bits & 0xFFu);
+    g = static_cast<uint8_t>((bits >> 8) & 0xFFu);
+    b = static_cast<uint8_t>((bits >> 16) & 0xFFu);
+    a = static_cast<uint8_t>((bits >> 24) & 0xFFu);
+}
+
+inline float decode_raw_float32_rgba8(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+    const uint32_t bits = static_cast<uint32_t>(r) | (static_cast<uint32_t>(g) << 8) |
+                          (static_cast<uint32_t>(b) << 16) | (static_cast<uint32_t>(a) << 24);
+    return std::bit_cast<float>(bits);
+}
+
+struct DepthFrameStats {
+    float min_val = 0.0f;
+    float p50_val = 0.0f;
+    float max_val = 0.0f;
+    float sky_frac = 0.0f;
+    float post_clear_frac = 0.0f; // Fraction of pixels tagged with sign bit (composited post-clear pass)
+};
+
+// Fast strided depth statistics for ML per-frame sidecar telemetry (~32K samples at 1080p).
+inline DepthFrameStats compute_depth_stats(const float* data, size_t count, float clear_depth) {
+    DepthFrameStats out{};
+    if (!data || count == 0) return out;
+    const size_t stride = std::max<size_t>(1, count / 32768);
+    const bool have_clear = std::isfinite(clear_depth);
+    std::vector<float> samples;
+    samples.reserve(count / stride + 1);
+    size_t total = 0;
+    size_t sky = 0;
+    size_t post_clear = 0;
+    float lo = std::numeric_limits<float>::infinity();
+    float hi = -std::numeric_limits<float>::infinity();
+    for (size_t i = 0; i < count; i += stride) {
+        const float raw = data[i];
+        if (!std::isfinite(raw)) continue;
+        ++total;
+        if (std::signbit(raw)) ++post_clear;
+        const float v = std::fabs(raw);
+        if (have_clear && std::fabs(v - clear_depth) <= 1e-7f) ++sky;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+        samples.push_back(v);
+    }
+    if (samples.empty()) return out;
+    std::nth_element(samples.begin(), samples.begin() + samples.size() / 2, samples.end());
+    out.min_val = lo;
+    out.p50_val = samples[samples.size() / 2];
+    out.max_val = hi;
+    out.sky_frac = total ? static_cast<float>(sky) / static_cast<float>(total) : 0.0f;
+    out.post_clear_frac = total ? static_cast<float>(post_clear) / static_cast<float>(total) : 0.0f;
+    return out;
 }
 
 struct AutoDepthConfig {

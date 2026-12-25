@@ -17,6 +17,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,13 @@ using PFN_CreateDSV = HRESULT(STDMETHODCALLTYPE*)(ID3D11Device*, ID3D11Resource*
 using PFN_OMSetRenderTargets = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, ID3D11RenderTargetView* const*, ID3D11DepthStencilView*);
 using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, const D3D11_VIEWPORT*);
 using PFN_ClearDSV = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11DepthStencilView*, UINT, FLOAT, UINT8);
+using PFN_DrawIndexed = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, INT);
+using PFN_Draw = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT);
+using PFN_DrawIndexedInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
+using PFN_DrawInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
+using PFN_DrawIndexedInstancedIndirect = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using PFN_DrawInstancedIndirect = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
+using PFN_ExecuteCommandList = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
 
 PFN_Present oPresent = nullptr;
 PFN_Present1 oPresent1 = nullptr;
@@ -55,11 +63,27 @@ PFN_CreateDSV oCreateDSV = nullptr;
 PFN_OMSetRenderTargets oOMSetRenderTargets = nullptr;
 PFN_RSSetViewports oRSSetViewports = nullptr;
 PFN_ClearDSV oClearDSV = nullptr;
+PFN_DrawIndexed oDrawIndexed = nullptr;
+PFN_Draw oDraw = nullptr;
+PFN_DrawIndexedInstanced oDrawIndexedInstanced = nullptr;
+PFN_DrawInstanced oDrawInstanced = nullptr;
+PFN_DrawIndexedInstancedIndirect oDrawIndexedInstancedIndirect = nullptr;
+PFN_DrawInstancedIndirect oDrawInstancedIndirect = nullptr;
+PFN_ExecuteCommandList oExecuteCommandList = nullptr;
 PFN_OMSetRenderTargets oProtectedOMSetRenderTargets = nullptr;
 PFN_RSSetViewports oProtectedRSSetViewports = nullptr;
 PFN_ClearDSV oProtectedClearDSV = nullptr;
+PFN_DrawIndexed oProtectedDrawIndexed = nullptr;
+PFN_Draw oProtectedDraw = nullptr;
+PFN_DrawIndexedInstanced oProtectedDrawIndexedInstanced = nullptr;
+PFN_DrawInstanced oProtectedDrawInstanced = nullptr;
+PFN_DrawIndexedInstancedIndirect oProtectedDrawIndexedInstancedIndirect = nullptr;
+PFN_DrawInstancedIndirect oProtectedDrawInstancedIndirect = nullptr;
+PFN_ExecuteCommandList oProtectedExecuteCommandList = nullptr;
 
 std::atomic<bool> g_dxgi_hooks_installed{false};
+alignas(64) std::atomic<ID3D11DeviceContext*> g_dx11_ctx_atomic{nullptr};
+alignas(64) std::atomic<uint32_t> g_dx11_pending_draws{0};
 
 // Private-data GUID storing the original DXGI_FORMAT on depth textures promoted to typeless.
 constexpr GUID kGuidOrigDepthFmt = {0x8f4b9b7a, 0x3c2d, 0x4e1f, {0x9a, 0x6b, 0x7d, 0x8e, 0x5f, 0x4c, 0x3b, 0x2a}};
@@ -95,9 +119,22 @@ struct Dx11State {
 
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> ctx;
+    ComPtr<ID3D11DeviceContext1> ctx1;
     uintptr_t bound_depth = 0;
+    uint32_t bound_depth_w = 0;
+    uint32_t bound_depth_h = 0;
     DepthRegion render_region;
     std::unordered_map<uintptr_t, ComPtr<ID3D11Texture2D>> known_depth_res;
+
+    // Per-frame flat DSV lookup cache (avoids GetResource/QI/GetDesc on repeated OMSetRenderTargets binds).
+    struct DsvCacheEntry {
+        ID3D11DepthStencilView* dsv = nullptr;
+        uintptr_t key = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+    };
+    DsvCacheEntry dsv_cache[8]{};
+    uint32_t dsv_cache_count = 0;
 
     // Depth conversion compute pipeline
     ComPtr<ID3D11ComputeShader> cs_depth;
@@ -117,11 +154,15 @@ struct Dx11State {
     ComPtr<ID3D11ShaderResourceView> capture_depth_srv;
     ComPtr<ID3D11Texture2D> capture_depth_srv_source;
     DXGI_FORMAT capture_depth_srv_format = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D11ShaderResourceView> capture_post_srv;
+    ComPtr<ID3D11Texture2D> capture_post_srv_source;
+    DXGI_FORMAT capture_post_srv_format = DXGI_FORMAT_UNKNOWN;
 
     // Copy-before-clear snapshot
     ComPtr<ID3D11Texture2D> clear_snap_tex;
     uintptr_t clear_snap_key = 0;
     bool clear_snap_valid_this_frame = false;
+    float observed_clear_depth = std::numeric_limits<float>::quiet_NaN();
 
     // 3-slot staging ring
     DXGI_FORMAT bb_format = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -143,6 +184,9 @@ struct Dx11State {
     ComPtr<ID3D11Texture2D> font_tex;
     ComPtr<ID3D11ShaderResourceView> font_srv;
     uint32_t font_w = 0, font_h = 0;
+    OverlayCorner last_overlay_corner = OverlayCorner::TopLeft;
+    bool overlay_cb_valid = false;
+    std::unordered_map<ID3D11Texture2D*, ComPtr<ID3D11RenderTargetView>> backbuf_rtvs;
     OverlayBitmapCache overlay_cache;
 
     DepthHeuristic heuristic;
@@ -174,8 +218,13 @@ void release_size_dependent() {
     g_dx11.srv_copy_tex.Reset();
     g_dx11.capture_depth_srv.Reset();
     g_dx11.capture_depth_srv_source.Reset();
+    g_dx11.capture_post_srv.Reset();
+    g_dx11.capture_post_srv_source.Reset();
     g_dx11.clear_snap_tex.Reset();
     g_dx11.capture_context.Reset();
+    g_dx11.backbuf_rtvs.clear();
+    g_dx11.overlay_cb_valid = false;
+    g_dx11.dsv_cache_count = 0;
     g_dx11.known_depth_res.clear();
     g_dx11.width = 0;
     g_dx11.height = 0;
@@ -184,12 +233,15 @@ void release_size_dependent() {
     g_dx11.heuristic.begin_frame(g_dx11.frame_idx);
 }
 
-bool ensure_pipeline(IDXGISwapChain* swap) {
+bool ensure_pipeline(IDXGISwapChain* swap, const DXGI_SWAP_CHAIN_DESC& scd) {
     if (!g_dx11.device) {
         if (FAILED(swap->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(g_dx11.device.GetAddressOf())))) {
             return false;
         }
         g_dx11.device->GetImmediateContext(g_dx11.ctx.GetAddressOf());
+        g_dx11.ctx.As(&g_dx11.ctx1);
+        g_dx11_ctx_atomic.store(g_dx11.ctx.Get(), std::memory_order_release);
+        g_dx11_pending_draws.store(0, std::memory_order_relaxed);
         g_dx11.qpc_freq = qpc_frequency();
 
         g_dx11.device->CreateComputeShader(g_depth_convert_cs, sizeof(g_depth_convert_cs), nullptr, g_dx11.cs_depth.GetAddressOf());
@@ -234,8 +286,6 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
         g_dx11.initialized = true;
     }
 
-    DXGI_SWAP_CHAIN_DESC scd{};
-    if (FAILED(swap->GetDesc(&scd))) return false;
     const uint32_t w = scd.BufferDesc.Width;
     const uint32_t h = scd.BufferDesc.Height;
     if (w == 0 || h == 0) return false;
@@ -333,8 +383,16 @@ void draw_fps_overlay(IDXGISwapChain* swap, double fps, double rec_fps, bool rec
                       int64_t now, RecordingActivity activity) {
     ComPtr<ID3D11Texture2D> backbuf;
     if (FAILED(swap->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(backbuf.GetAddressOf())))) return;
-    ComPtr<ID3D11RenderTargetView> rtv;
-    if (FAILED(g_dx11.device->CreateRenderTargetView(backbuf.Get(), nullptr, rtv.GetAddressOf()))) return;
+    ID3D11RenderTargetView* rtv = nullptr;
+    if (auto it = g_dx11.backbuf_rtvs.find(backbuf.Get()); it != g_dx11.backbuf_rtvs.end()) {
+        rtv = it->second.Get();
+    } else {
+        if (g_dx11.backbuf_rtvs.size() >= 8) g_dx11.backbuf_rtvs.clear();
+        ComPtr<ID3D11RenderTargetView> created;
+        if (FAILED(g_dx11.device->CreateRenderTargetView(backbuf.Get(), nullptr, created.GetAddressOf()))) return;
+        rtv = created.Get();
+        g_dx11.backbuf_rtvs.emplace(backbuf.Get(), std::move(created));
+    }
 
     const bool text_changed = g_dx11.overlay_cache.update(fps, rec_fps, recording, activity, now, g_dx11.qpc_freq);
     const uint32_t bw = g_dx11.overlay_cache.bw;
@@ -371,17 +429,20 @@ void draw_fps_overlay(IDXGISwapChain* swap, double fps, double rec_fps, bool rec
         g_dx11.ctx->Unmap(g_dx11.font_tex.Get(), 0);
     }
 
-    float ndc_rect[4]{};
-    compute_overlay_ndc_rect(bw, bh, g_dx11.width, g_dx11.height, corner, ndc_rect);
-
-    if (SUCCEEDED(g_dx11.ctx->Map(g_dx11.cb_overlay.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-        auto* cb = static_cast<OverlayRectCB*>(m.pData);
-        std::memcpy(cb->ndc_rect, ndc_rect, sizeof(ndc_rect));
-        g_dx11.ctx->Unmap(g_dx11.cb_overlay.Get(), 0);
+    if (!g_dx11.overlay_cb_valid || recreated || corner != g_dx11.last_overlay_corner) {
+        float ndc_rect[4]{};
+        compute_overlay_ndc_rect(bw, bh, g_dx11.width, g_dx11.height, corner, ndc_rect);
+        if (SUCCEEDED(g_dx11.ctx->Map(g_dx11.cb_overlay.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            auto* cb = static_cast<OverlayRectCB*>(m.pData);
+            std::memcpy(cb->ndc_rect, ndc_rect, sizeof(ndc_rect));
+            g_dx11.ctx->Unmap(g_dx11.cb_overlay.Get(), 0);
+            g_dx11.last_overlay_corner = corner;
+            g_dx11.overlay_cb_valid = true;
+        }
     }
 
     D3D11_VIEWPORT vp{0.0f, 0.0f, static_cast<float>(g_dx11.width), static_cast<float>(g_dx11.height), 0.0f, 1.0f};
-    ID3D11RenderTargetView* rtvs[] = {rtv.Get()};
+    ID3D11RenderTargetView* rtvs[] = {rtv};
     ForwardContextCall overlay_context;
     g_dx11.ctx->OMSetRenderTargets(1, rtvs, nullptr);
     g_dx11.ctx->RSSetViewports(1, &vp);
@@ -435,8 +496,8 @@ void flush_pending_slot(SharedConfig* cfg, LONG generation) {
 
 class ScopedContextState {
 public:
-    explicit ScopedContextState(ID3D11DeviceContext* ctx) {
-        if (FAILED(ctx->QueryInterface(IID_PPV_ARGS(&context_)))) return;
+    explicit ScopedContextState(ID3D11DeviceContext1* ctx1) : context_(ctx1) {
+        if (!context_) return;
         if (!g_dx11.capture_context) {
             ComPtr<ID3D11Device1> device;
             if (FAILED(g_dx11.device.As(&device))) return;
@@ -454,7 +515,7 @@ public:
     explicit operator bool() const { return saved_ != nullptr; }
 
 private:
-    ComPtr<ID3D11DeviceContext1> context_;
+    ID3D11DeviceContext1* context_ = nullptr;
     ComPtr<ID3DDeviceContextState> saved_;
 };
 
@@ -466,49 +527,73 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
     const uint32_t mode = cfg ? static_cast<uint32_t>(cfg->depth_mode) : static_cast<uint32_t>(DepthMode::Rgb24Lossless);
     bool captured_depth = false;
     uint32_t depth_bpp = (mode == static_cast<uint32_t>(DepthMode::Gray8)) ? 1u : 4u;
+    uint32_t depth_src_w = 0, depth_src_h = 0, depth_src_fmt = 0;
+    uint32_t capture_flags = kCaptureFlagNone;
+    if (g_dx11.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM || g_dx11.bb_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        capture_flags |= kCaptureFlagHdrSwapchain;
+    }
 
     DepthCandidate cand{};
     if (want_depth && g_dx11.cs_depth &&
         select_depth_candidate(g_dx11.heuristic.ranked_candidates(), cfg, g_dx11.depth_sel, cand)) {
         ComPtr<ID3D11Texture2D> src_ref;
-        if (g_dx11.clear_snap_valid_this_frame && g_dx11.clear_snap_key == cand.key && g_dx11.clear_snap_tex) {
+        ComPtr<ID3D11Texture2D> live_ref;
+        bool using_clear_snap = false;
+        if (auto it = g_dx11.known_depth_res.find(static_cast<uintptr_t>(cand.key));
+            it != g_dx11.known_depth_res.end()) {
+            live_ref = it->second;
+        }
+        if (g_dx11.clear_snap_valid_this_frame && g_dx11.clear_snap_key == cand.key &&
+            g_dx11.clear_snap_tex && g_dx11.heuristic.prefer_clear_snap(cand.key)) {
             src_ref = g_dx11.clear_snap_tex;
-        } else if (auto it = g_dx11.known_depth_res.find(static_cast<uintptr_t>(cand.key));
-                   it != g_dx11.known_depth_res.end()) {
-            src_ref = it->second;
+            using_clear_snap = true;
+        } else {
+            src_ref = live_ref;
         }
         ID3D11Texture2D* src_tex = src_ref.Get();
         if (src_tex) {
         D3D11_TEXTURE2D_DESC td{};
         src_tex->GetDesc(&td);
+        depth_src_w = td.Width;
+        depth_src_h = td.Height;
+        depth_src_fmt = static_cast<uint32_t>(td.Format);
+        if (using_clear_snap) capture_flags |= kCaptureFlagClearSnapUsed;
+        if (td.SampleDesc.Count > 1) capture_flags |= kCaptureFlagMsaaDepth;
+        if (td.Width != g_dx11.width || td.Height != g_dx11.height) capture_flags |= kCaptureFlagResMismatch;
         const DXGI_FORMAT srv_fmt = to_srv_depth_format(td.Format);
         const bool multisampled = td.SampleDesc.Count > 1;
         auto* shader = multisampled ? g_dx11.cs_depth_msaa.Get() : g_dx11.cs_depth.Get();
         if (srv_fmt != DXGI_FORMAT_UNKNOWN && shader) {
-            ID3D11Texture2D* srv_tex = src_tex;
-            if ((td.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0 || td.Format != to_typeless_depth(td.Format)) {
-                if (!g_dx11.srv_copy_tex || g_dx11.srv_copy_w != td.Width ||
-                    g_dx11.srv_copy_h != td.Height || g_dx11.srv_copy_fmt != td.Format ||
-                    g_dx11.srv_copy_samples.Count != td.SampleDesc.Count ||
-                    g_dx11.srv_copy_samples.Quality != td.SampleDesc.Quality) {
+            auto make_sampleable = [&](ID3D11Texture2D* tex) -> ID3D11Texture2D* {
+                D3D11_TEXTURE2D_DESC d{};
+                tex->GetDesc(&d);
+                if ((d.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && d.Format == to_typeless_depth(d.Format)) {
+                    return tex;
+                }
+                if (!g_dx11.srv_copy_tex || g_dx11.srv_copy_w != d.Width ||
+                    g_dx11.srv_copy_h != d.Height || g_dx11.srv_copy_fmt != d.Format ||
+                    g_dx11.srv_copy_samples.Count != d.SampleDesc.Count ||
+                    g_dx11.srv_copy_samples.Quality != d.SampleDesc.Quality) {
                     g_dx11.srv_copy_tex.Reset();
-                    D3D11_TEXTURE2D_DESC ctd = td;
-                    ctd.Format = to_typeless_depth(td.Format);
+                    D3D11_TEXTURE2D_DESC ctd = d;
+                    ctd.Format = to_typeless_depth(d.Format);
                     ctd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                     ctd.Usage = D3D11_USAGE_DEFAULT;
                     ctd.CPUAccessFlags = 0;
                     if (SUCCEEDED(g_dx11.device->CreateTexture2D(&ctd, nullptr, g_dx11.srv_copy_tex.GetAddressOf()))) {
-                        g_dx11.srv_copy_w = td.Width;
-                        g_dx11.srv_copy_h = td.Height;
-                        g_dx11.srv_copy_fmt = td.Format;
-                        g_dx11.srv_copy_samples = td.SampleDesc;
+                        g_dx11.srv_copy_w = d.Width;
+                        g_dx11.srv_copy_h = d.Height;
+                        g_dx11.srv_copy_fmt = d.Format;
+                        g_dx11.srv_copy_samples = d.SampleDesc;
                     }
                 }
                 if (g_dx11.srv_copy_tex) {
-                    g_dx11.ctx->CopyResource(g_dx11.srv_copy_tex.Get(), src_tex);
-                    srv_tex = g_dx11.srv_copy_tex.Get();
+                    g_dx11.ctx->CopyResource(g_dx11.srv_copy_tex.Get(), tex);
+                    return g_dx11.srv_copy_tex.Get();
                 }
-            }
+                return tex;
+            };
+            ID3D11Texture2D* srv_tex = make_sampleable(src_tex);
 
             D3D11_SHADER_RESOURCE_VIEW_DESC srvd{};
             srvd.Format = srv_fmt;
@@ -521,24 +606,52 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
                 g_dx11.capture_depth_srv_source = SUCCEEDED(view_result) ? srv_tex : nullptr;
                 g_dx11.capture_depth_srv_format = srv_fmt;
             }
+            bool composite_post = false;
+            ID3D11ShaderResourceView* post_srv = g_dx11.capture_depth_srv.Get();
+            if (SUCCEEDED(view_result) && using_clear_snap && live_ref &&
+                g_dx11.heuristic.draws_after_clear(cand.key) > 0 && std::isfinite(g_dx11.observed_clear_depth)) {
+                D3D11_TEXTURE2D_DESC ltd{};
+                live_ref->GetDesc(&ltd);
+                if (ltd.Width == td.Width && ltd.Height == td.Height && ltd.SampleDesc.Count == td.SampleDesc.Count) {
+                    const DXGI_FORMAT post_fmt = to_srv_depth_format(ltd.Format);
+                    if (post_fmt != DXGI_FORMAT_UNKNOWN) {
+                        ID3D11Texture2D* post_tex = make_sampleable(live_ref.Get());
+                        D3D11_SHADER_RESOURCE_VIEW_DESC psrvd = srvd;
+                        psrvd.Format = post_fmt;
+                        HRESULT pres = S_OK;
+                        if (!g_dx11.capture_post_srv || g_dx11.capture_post_srv_source.Get() != post_tex ||
+                            g_dx11.capture_post_srv_format != post_fmt) {
+                            pres = g_dx11.device->CreateShaderResourceView(post_tex, &psrvd, g_dx11.capture_post_srv.ReleaseAndGetAddressOf());
+                            g_dx11.capture_post_srv_source = SUCCEEDED(pres) ? post_tex : nullptr;
+                            g_dx11.capture_post_srv_format = post_fmt;
+                        }
+                        if (SUCCEEDED(pres) && g_dx11.capture_post_srv) {
+                            post_srv = g_dx11.capture_post_srv.Get();
+                            composite_post = true;
+                        }
+                    }
+                }
+            }
             if (SUCCEEDED(view_result)) {
                 D3D11_MAPPED_SUBRESOURCE m{};
                 if (!g_dx11.cb_depth || FAILED(g_dx11.ctx->Map(g_dx11.cb_depth.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) return;
                 auto* p = static_cast<DepthConvertParams*>(m.pData);
-                *p = make_depth_convert_params(g_dx11.width, g_dx11.height, td.Width, td.Height, mode, cfg, &cand.region);
+                *p = make_depth_convert_params(g_dx11.width, g_dx11.height, td.Width, td.Height, mode, cfg, &cand.region,
+                                               composite_post, g_dx11.observed_clear_depth);
                 g_dx11.ctx->Unmap(g_dx11.cb_depth.Get(), 0);
 
                 g_dx11.ctx->CSSetShader(shader, nullptr, 0);
                 g_dx11.ctx->CSSetConstantBuffers(0, 1, g_dx11.cb_depth.GetAddressOf());
-                g_dx11.ctx->CSSetShaderResources(0, 1, g_dx11.capture_depth_srv.GetAddressOf());
+                ID3D11ShaderResourceView* srvs[2] = {g_dx11.capture_depth_srv.Get(), post_srv};
+                g_dx11.ctx->CSSetShaderResources(0, 2, srvs);
                 ID3D11UnorderedAccessView* uavs[] = {g_dx11.out_gray_uav.Get(), g_dx11.out_rgba_uav.Get()};
                 g_dx11.ctx->CSSetUnorderedAccessViews(0, 2, uavs, nullptr);
                 g_dx11.ctx->Dispatch((g_dx11.width + 15) / 16, (g_dx11.height + 15) / 16, 1);
 
                 ID3D11UnorderedAccessView* null_uavs[2]{};
-                ID3D11ShaderResourceView* null_srvs[1]{};
+                ID3D11ShaderResourceView* null_srvs[2]{};
                 g_dx11.ctx->CSSetUnorderedAccessViews(0, 2, null_uavs, nullptr);
-                g_dx11.ctx->CSSetShaderResources(0, 1, null_srvs);
+                g_dx11.ctx->CSSetShaderResources(0, 2, null_srvs);
 
                 ensure_depth_staging(write_slot, depth_bpp);
                 if (g_dx11.depth_staging[write_slot]) {
@@ -578,7 +691,9 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
     }
 
     g_dx11.slots.mark_queued(write_slot, now_qpc, generation, preview_only, mode, capture_color,
-                             captured_depth, depth_bpp, g_dx11.bb_format == DXGI_FORMAT_R8G8B8A8_UNORM);
+                             captured_depth, depth_bpp, g_dx11.bb_format == DXGI_FORMAT_R8G8B8A8_UNORM,
+                             g_dx11.frame_idx, depth_src_w, depth_src_h, depth_src_fmt,
+                             g_dx11.observed_clear_depth, capture_flags);
 }
 
 void on_present_common(IDXGISwapChain* swap, UINT flags) {
@@ -602,12 +717,18 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
                                                                         scd.BufferDesc.Width, scd.BufferDesc.Height, scd.OutputWindow);
     if (selected && g_dx11.owner != swap) {
         g_dx11 = Dx11State{};
+        g_dx11_ctx_atomic.store(nullptr, std::memory_order_release);
+        g_dx11_pending_draws.store(0, std::memory_order_relaxed);
         g_dx11.owner = swap;
         g_dx11.window = scd.OutputWindow;
     }
     const bool capture_or_overlay = selected && cfg &&
         (cfg->recording || cfg->preview_enabled || cfg->overlay_enabled);
-    if (capture_or_overlay && ensure_pipeline(swap)) {
+    if (capture_or_overlay && ensure_pipeline(swap, scd)) {
+        const uint32_t pending = g_dx11_pending_draws.exchange(0, std::memory_order_relaxed);
+        if (pending > 0 && g_dx11.bound_depth && g_dx11.width > 0) {
+            g_dx11.heuristic.record_draws(g_dx11.bound_depth, pending, g_dx11.bound_depth_w, g_dx11.bound_depth_h, g_dx11.width, g_dx11.height);
+        }
         int64_t now_qpc = 0;
         const double fps = tick_fps_and_telemetry(cfg, 1, g_dx11.last_qpc, g_dx11.qpc_freq,
                                                   g_dx11.smoothed_fps, g_dx11.depth_sel, now_qpc);
@@ -621,9 +742,11 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
         const uint32_t slot = g_dx11.slots.acquire_free_slot();
         const auto decision = decide_capture(cfg, g_ipc_ring, slot < kStagingSlots, now_qpc, g_dx11.qpc_freq, g_dx11.cadence);
 
+        // DX11 CopyResource executes strictly before draw_fps_overlay on the immediate context,
+        // so the red recording FPS indicator is safe to display without contaminating RGB.
         const bool draw_overlay = (cfg && cfg->overlay_enabled != 0);
         if (decision.capture_now() || draw_overlay) {
-            ScopedContextState state(g_dx11.ctx.Get());
+            ScopedContextState state(g_dx11.ctx1.Get());
             if (state) {
                 if (decision.capture_now()) {
                     capture_frame(swap, cfg, slot, now_qpc, decision.is_preview, generation);
@@ -638,6 +761,7 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
         }
 
         g_dx11.frame_idx++;
+        g_dx11.dsv_cache_count = 0;
         g_dx11.heuristic.end_frame_prune();
         if (g_dx11.known_depth_res.size() > 8) {
             const auto active = g_dx11.heuristic.ranked_candidates();
@@ -735,25 +859,125 @@ HRESULT STDMETHODCALLTYPE hkCreateDSV(ID3D11Device* dev, ID3D11Resource* res,
     return oCreateDSV(dev, res, desc, out);
 }
 
+inline void record_dx11_draw(ID3D11DeviceContext* ctx) {
+    if (!g_forwarding_context_call && ctx == g_dx11_ctx_atomic.load(std::memory_order_relaxed)) {
+        // Immediate context calls are serialized by D3D11; avoid LOCK XADD on every draw call.
+        const uint32_t cur = g_dx11_pending_draws.load(std::memory_order_relaxed);
+        if (cur < 100000) g_dx11_pending_draws.store(cur + 1, std::memory_order_relaxed);
+    }
+}
+
+void flush_dx11_pending_draws_locked() {
+    const uint32_t pending = g_dx11_pending_draws.exchange(0, std::memory_order_relaxed);
+    if (pending > 0 && g_dx11.bound_depth && g_dx11.width > 0) {
+        g_dx11.heuristic.record_draws(g_dx11.bound_depth, pending, g_dx11.bound_depth_w, g_dx11.bound_depth_h,
+                                      g_dx11.width, g_dx11.height);
+    }
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDrawIndexed(ID3D11DeviceContext* ctx, UINT index_count, UINT start_index, INT base_vertex) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDrawIndexed : oDrawIndexed)(ctx, index_count, start_index, base_vertex);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDraw(ID3D11DeviceContext* ctx, UINT vertex_count, UINT start_vertex) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDraw : oDraw)(ctx, vertex_count, start_vertex);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDrawIndexedInstanced(ID3D11DeviceContext* ctx, UINT index_count, UINT instance_count,
+                                              UINT start_index, INT base_vertex, UINT start_instance) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDrawIndexedInstanced : oDrawIndexedInstanced)(
+        ctx, index_count, instance_count, start_index, base_vertex, start_instance);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDrawInstanced(ID3D11DeviceContext* ctx, UINT vertex_count, UINT instance_count,
+                                       UINT start_vertex, UINT start_instance) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDrawInstanced : oDrawInstanced)(ctx, vertex_count, instance_count, start_vertex, start_instance);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDrawIndexedInstancedIndirect(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, UINT offset) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDrawIndexedInstancedIndirect : oDrawIndexedInstancedIndirect)(ctx, buf, offset);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDrawInstancedIndirect(ID3D11DeviceContext* ctx, ID3D11Buffer* buf, UINT offset) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDrawInstancedIndirect : oDrawInstancedIndirect)(ctx, buf, offset);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkExecuteCommandList(ID3D11DeviceContext* ctx, ID3D11CommandList* cmd_list, BOOL restore) {
+    DetourScope detour;
+    record_dx11_draw(ctx);
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedExecuteCommandList : oExecuteCommandList)(ctx, cmd_list, restore);
+}
+
 template<unsigned variant>
 void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT num_rtv,
                                           ID3D11RenderTargetView* const* rtvs, ID3D11DepthStencilView* dsv) {
     DetourScope detour;
-    if (!g_forwarding_context_call && !unload_requested().load(std::memory_order_acquire)) {
+    // Fast-path skip deferred-context worker threads BEFORE touching g_mutex.
+    if (!g_forwarding_context_call && ctx == g_dx11_ctx_atomic.load(std::memory_order_relaxed) &&
+        !unload_requested().load(std::memory_order_relaxed)) {
         std::lock_guard lock(g_mutex);
         if (ctx == g_dx11.ctx.Get()) {
+            flush_dx11_pending_draws_locked();
             g_dx11.bound_depth = 0;
+            g_dx11.bound_depth_w = 0;
+            g_dx11.bound_depth_h = 0;
             if (dsv && g_dx11.width > 0) {
-                ComPtr<ID3D11Resource> res;
-                dsv->GetResource(res.GetAddressOf());
-                ComPtr<ID3D11Texture2D> tex;
-                if (res && SUCCEEDED(res.As(&tex))) {
-                    D3D11_TEXTURE2D_DESC td{};
-                    tex->GetDesc(&td);
-                    g_dx11.bound_depth = reinterpret_cast<uintptr_t>(tex.Get());
-                    g_dx11.known_depth_res[g_dx11.bound_depth] = tex;
-                    g_dx11.heuristic.record_draw(g_dx11.bound_depth, td.Width, td.Height, g_dx11.width, g_dx11.height);
-                    g_dx11.heuristic.set_region(g_dx11.bound_depth, g_dx11.render_region);
+                bool hit = false;
+                for (uint32_t i = 0; i < g_dx11.dsv_cache_count; ++i) {
+                    if (g_dx11.dsv_cache[i].dsv == dsv) {
+                        g_dx11.bound_depth = g_dx11.dsv_cache[i].key;
+                        g_dx11.bound_depth_w = g_dx11.dsv_cache[i].width;
+                        g_dx11.bound_depth_h = g_dx11.dsv_cache[i].height;
+                        g_dx11.heuristic.record_bind(g_dx11.bound_depth, g_dx11.bound_depth_w, g_dx11.bound_depth_h,
+                                                     g_dx11.width, g_dx11.height);
+                        g_dx11.heuristic.set_region(g_dx11.bound_depth, g_dx11.render_region);
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    ComPtr<ID3D11Resource> res;
+                    dsv->GetResource(res.GetAddressOf());
+                    ComPtr<ID3D11Texture2D> tex;
+                    if (res && SUCCEEDED(res.As(&tex))) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        tex->GetDesc(&td);
+                        g_dx11.bound_depth = reinterpret_cast<uintptr_t>(tex.Get());
+                        g_dx11.bound_depth_w = td.Width;
+                        g_dx11.bound_depth_h = td.Height;
+                        g_dx11.known_depth_res[g_dx11.bound_depth] = tex;
+                        if (g_dx11.dsv_cache_count < 8) {
+                            g_dx11.dsv_cache[g_dx11.dsv_cache_count++] = {dsv, g_dx11.bound_depth, td.Width, td.Height};
+                        }
+                        g_dx11.heuristic.record_bind(g_dx11.bound_depth, td.Width, td.Height, g_dx11.width, g_dx11.height);
+                        g_dx11.heuristic.set_region(g_dx11.bound_depth, g_dx11.render_region);
+                    }
                 }
             }
         }
@@ -766,7 +990,9 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D11DeviceContext* ctx, UINT num_r
 template<unsigned variant>
 void STDMETHODCALLTYPE hkRSSetViewports(ID3D11DeviceContext* ctx, UINT count, const D3D11_VIEWPORT* viewports) {
     DetourScope detour;
-    if (!g_forwarding_context_call && !unload_requested().load(std::memory_order_acquire)) {
+    // Fast-path skip deferred-context worker threads BEFORE touching g_mutex.
+    if (!g_forwarding_context_call && ctx == g_dx11_ctx_atomic.load(std::memory_order_relaxed) &&
+        !unload_requested().load(std::memory_order_relaxed)) {
         std::lock_guard lock(g_mutex);
         if (ctx == g_dx11.ctx.Get()) {
             g_dx11.render_region = (count >= 1 && viewports)
@@ -784,7 +1010,8 @@ template<unsigned variant>
 void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilView* dsv,
                                 UINT flags, FLOAT depth, UINT8 stencil) {
     DetourScope detour;
-    if (!g_forwarding_context_call && !unload_requested().load(std::memory_order_acquire) &&
+    if (!g_forwarding_context_call && ctx == g_dx11_ctx_atomic.load(std::memory_order_relaxed) &&
+        !unload_requested().load(std::memory_order_relaxed) &&
         dsv && (flags & D3D11_CLEAR_DEPTH) && g_dx11.width > 0 &&
         g_config_view.get() && g_config_view.get()->depth_enabled) {
         ComPtr<ID3D11Resource> res;
@@ -794,14 +1021,15 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
             D3D11_TEXTURE2D_DESC td{};
             tex->GetDesc(&td);
             std::lock_guard lock(g_mutex);
+            flush_dx11_pending_draws_locked();
             const uintptr_t key = reinterpret_cast<uintptr_t>(tex.Get());
             const auto ranked = g_dx11.heuristic.ranked_candidates();
             const uint64_t target_key = active_depth_key_for_clear(ranked, g_dx11.depth_sel);
-            bool has_enough_draws = false;
-            for (const auto& c : ranked) {
-                if (c.key == target_key) { has_enough_draws = (c.draw_calls >= 5); break; }
+            if (target_key == key || target_key == 0) {
+                g_dx11.observed_clear_depth = depth;
+                write_observed_clear_depth(g_config_view.get(), depth);
             }
-            if (target_key == key && has_enough_draws && g_dx11.device) {
+            if (target_key == key && g_dx11.heuristic.should_snapshot_before_clear(key, 1) && g_dx11.device) {
                 if (g_dx11.clear_snap_tex) {
                     D3D11_TEXTURE2D_DESC snap{};
                     g_dx11.clear_snap_tex->GetDesc(&snap);
@@ -895,20 +1123,41 @@ bool install_dx11_hooks() {
 
     MH_CreateHook(dev_vt[5], reinterpret_cast<void*>(hkCreateTexture2D), reinterpret_cast<void**>(&oCreateTexture2D));
     MH_CreateHook(dev_vt[10], reinterpret_cast<void*>(hkCreateDSV), reinterpret_cast<void**>(&oCreateDSV));
+    const auto draw_idx = ctx_vt[12];
+    const auto draw = ctx_vt[13];
+    const auto draw_idx_inst = ctx_vt[20];
+    const auto draw_inst = ctx_vt[21];
     const auto bind = ctx_vt[33];
+    const auto draw_idx_ind = ctx_vt[39];
+    const auto draw_ind = ctx_vt[40];
     const auto viewport = ctx_vt[44];
     const auto clear = ctx_vt[53];
+    const auto exec_cl = ctx_vt[58];
+    MH_CreateHook(draw_idx, reinterpret_cast<void*>(hkDrawIndexed<0>), reinterpret_cast<void**>(&oDrawIndexed));
+    MH_CreateHook(draw, reinterpret_cast<void*>(hkDraw<0>), reinterpret_cast<void**>(&oDraw));
+    MH_CreateHook(draw_idx_inst, reinterpret_cast<void*>(hkDrawIndexedInstanced<0>), reinterpret_cast<void**>(&oDrawIndexedInstanced));
+    MH_CreateHook(draw_inst, reinterpret_cast<void*>(hkDrawInstanced<0>), reinterpret_cast<void**>(&oDrawInstanced));
     MH_CreateHook(bind, reinterpret_cast<void*>(hkOMSetRenderTargets<0>), reinterpret_cast<void**>(&oOMSetRenderTargets));
+    MH_CreateHook(draw_idx_ind, reinterpret_cast<void*>(hkDrawIndexedInstancedIndirect<0>), reinterpret_cast<void**>(&oDrawIndexedInstancedIndirect));
+    MH_CreateHook(draw_ind, reinterpret_cast<void*>(hkDrawInstancedIndirect<0>), reinterpret_cast<void**>(&oDrawInstancedIndirect));
     MH_CreateHook(viewport, reinterpret_cast<void*>(hkRSSetViewports<0>), reinterpret_cast<void**>(&oRSSetViewports));
     MH_CreateHook(clear, reinterpret_cast<void*>(hkClearDSV<0>), reinterpret_cast<void**>(&oClearDSV));
+    MH_CreateHook(exec_cl, reinterpret_cast<void*>(hkExecuteCommandList<0>), reinterpret_cast<void**>(&oExecuteCommandList));
     ComPtr<ID3D11Multithread> threading;
     if (SUCCEEDED(ctx.As(&threading))) {
         // The runtime can replace these dispatch entries in place.
         const BOOL old = threading->SetMultithreadProtected(TRUE);
         const auto protected_vt = *reinterpret_cast<void***>(ctx.Get());
+        if (protected_vt[12] != draw_idx) MH_CreateHook(protected_vt[12], reinterpret_cast<void*>(hkDrawIndexed<1>), reinterpret_cast<void**>(&oProtectedDrawIndexed));
+        if (protected_vt[13] != draw) MH_CreateHook(protected_vt[13], reinterpret_cast<void*>(hkDraw<1>), reinterpret_cast<void**>(&oProtectedDraw));
+        if (protected_vt[20] != draw_idx_inst) MH_CreateHook(protected_vt[20], reinterpret_cast<void*>(hkDrawIndexedInstanced<1>), reinterpret_cast<void**>(&oProtectedDrawIndexedInstanced));
+        if (protected_vt[21] != draw_inst) MH_CreateHook(protected_vt[21], reinterpret_cast<void*>(hkDrawInstanced<1>), reinterpret_cast<void**>(&oProtectedDrawInstanced));
         if (protected_vt[33] != bind) MH_CreateHook(protected_vt[33], reinterpret_cast<void*>(hkOMSetRenderTargets<1>), reinterpret_cast<void**>(&oProtectedOMSetRenderTargets));
+        if (protected_vt[39] != draw_idx_ind) MH_CreateHook(protected_vt[39], reinterpret_cast<void*>(hkDrawIndexedInstancedIndirect<1>), reinterpret_cast<void**>(&oProtectedDrawIndexedInstancedIndirect));
+        if (protected_vt[40] != draw_ind) MH_CreateHook(protected_vt[40], reinterpret_cast<void*>(hkDrawInstancedIndirect<1>), reinterpret_cast<void**>(&oProtectedDrawInstancedIndirect));
         if (protected_vt[44] != viewport) MH_CreateHook(protected_vt[44], reinterpret_cast<void*>(hkRSSetViewports<1>), reinterpret_cast<void**>(&oProtectedRSSetViewports));
         if (protected_vt[53] != clear) MH_CreateHook(protected_vt[53], reinterpret_cast<void*>(hkClearDSV<1>), reinterpret_cast<void**>(&oProtectedClearDSV));
+        if (protected_vt[58] != exec_cl) MH_CreateHook(protected_vt[58], reinterpret_cast<void*>(hkExecuteCommandList<1>), reinterpret_cast<void**>(&oProtectedExecuteCommandList));
         threading->SetMultithreadProtected(old);
     }
     return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
@@ -916,6 +1165,8 @@ bool install_dx11_hooks() {
 
 void remove_dx11_hooks() {
     std::lock_guard lock(g_mutex);
+    g_dx11_ctx_atomic.store(nullptr, std::memory_order_release);
+    g_dx11_pending_draws.store(0, std::memory_order_relaxed);
     release_size_dependent();
     g_dx11 = Dx11State{};
     g_dxgi_hooks_installed.store(false, std::memory_order_release);

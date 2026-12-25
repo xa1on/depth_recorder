@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,10 @@ using PFN_RSSetViewports = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, 
 using PFN_OMSetRenderTargets = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_CPU_DESCRIPTOR_HANDLE*, BOOL, const D3D12_CPU_DESCRIPTOR_HANDLE*);
 using PFN_ClearDepthStencilView = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, FLOAT, UINT8, UINT, const D3D12_RECT*);
 using PFN_ResourceBarrier = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, const D3D12_RESOURCE_BARRIER*);
+using PFN_CmdClose = HRESULT(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*);
+using PFN_DrawInstanced12 = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, UINT);
+using PFN_DrawIndexedInstanced12 = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, UINT, UINT, INT, UINT);
+using PFN_ExecuteIndirect12 = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, ID3D12CommandSignature*, UINT, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64);
 
 PFN_ExecuteCommandLists oExecuteCommandLists = nullptr;
 PFN_CreateDepthStencilView oCreateDepthStencilView = nullptr;
@@ -55,6 +60,20 @@ PFN_RSSetViewports oRSSetViewports = nullptr;
 PFN_OMSetRenderTargets oOMSetRenderTargets = nullptr;
 PFN_ClearDepthStencilView oClearDepthStencilView = nullptr;
 PFN_ResourceBarrier oResourceBarrier = nullptr;
+PFN_CmdClose oCmdClose = nullptr;
+PFN_DrawInstanced12 oDrawInstanced12 = nullptr;
+PFN_DrawIndexedInstanced12 oDrawIndexedInstanced12 = nullptr;
+PFN_ExecuteIndirect12 oExecuteIndirect12 = nullptr;
+
+struct BoundDepthInfo {
+    uintptr_t key = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+thread_local bool g_in_dx12_internal = false;
+thread_local ID3D12GraphicsCommandList* g_tl_draw_cmd = nullptr;
+thread_local uint32_t g_tl_draw_count = 0;
 
 struct PendingBarrier {
     ID3D12Resource* res = nullptr;
@@ -75,7 +94,7 @@ std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_res_state;
 std::unordered_map<uintptr_t, ComPtr<ID3D12Resource>> g_known_depth_res;
 std::unordered_map<ID3D12CommandList*, std::vector<PendingBarrier>> g_cmdlist_barriers;
 std::unordered_map<ID3D12GraphicsCommandList*, DepthRegion> g_cmdlist_viewports;
-std::unordered_map<ID3D12GraphicsCommandList*, uintptr_t> g_cmdlist_bound_depth;
+std::unordered_map<ID3D12GraphicsCommandList*, BoundDepthInfo> g_cmdlist_bound_depth;
 
 struct Dx12State {
     IDXGISwapChain* owner = nullptr;
@@ -102,23 +121,29 @@ struct Dx12State {
     ComPtr<ID3D12RootSignature> cs_root_sig;
     ComPtr<ID3D12PipelineState> cs_pso;
     ComPtr<ID3D12PipelineState> cs_pso_msaa;
-    ComPtr<ID3D12DescriptorHeap> cs_heap; // 3 descriptors: t0, u0, u1
+    ComPtr<ID3D12DescriptorHeap> cs_heap; // 4 descriptors per slot: t0, t1, u0, u1
     uint32_t srv_uav_inc = 0;
 
     ComPtr<ID3D12Resource> out_gray_tex;
     ComPtr<ID3D12Resource> out_rgba_tex;
 
-    // Copy target for depth texture per slot (avoids DENY_SHADER_RESOURCE / in-flight descriptor races)
+    // Copy targets for depth & post-clear depth per slot (avoids DENY_SHADER_RESOURCE / in-flight races)
     ComPtr<ID3D12Resource> srv_copy_tex[kStagingSlots];
     uint32_t srv_copy_w[kStagingSlots]{};
     uint32_t srv_copy_h[kStagingSlots]{};
     uint32_t srv_copy_samples[kStagingSlots]{};
     DXGI_FORMAT srv_copy_fmt[kStagingSlots]{};
+    ComPtr<ID3D12Resource> post_copy_tex[kStagingSlots];
+    uint32_t post_copy_w[kStagingSlots]{};
+    uint32_t post_copy_h[kStagingSlots]{};
+    uint32_t post_copy_samples[kStagingSlots]{};
+    DXGI_FORMAT post_copy_fmt[kStagingSlots]{};
 
     // Copy-before-clear snapshot
     ComPtr<ID3D12Resource> clear_snap_tex;
     uintptr_t clear_snap_key = 0;
     bool clear_snap_valid_this_frame = false;
+    float observed_clear_depth = std::numeric_limits<float>::quiet_NaN();
 
     // 3-slot readback ring
     ComPtr<ID3D12Resource> color_readback[kStagingSlots];
@@ -182,6 +207,11 @@ void release_size_dependent() {
         g_dx12.srv_copy_h[i] = 0;
         g_dx12.srv_copy_samples[i] = 0;
         g_dx12.srv_copy_fmt[i] = DXGI_FORMAT_UNKNOWN;
+        g_dx12.post_copy_tex[i].Reset();
+        g_dx12.post_copy_w[i] = 0;
+        g_dx12.post_copy_h[i] = 0;
+        g_dx12.post_copy_samples[i] = 0;
+        g_dx12.post_copy_fmt[i] = DXGI_FORMAT_UNKNOWN;
         g_dx12.retired[i].clear();
     }
     g_dx12.out_gray_tex.Reset();
@@ -244,7 +274,7 @@ bool create_root_sigs_and_psos(DXGI_FORMAT bb_fmt) {
     if (!g_dx12.cs_root_sig) {
         D3D12_DESCRIPTOR_RANGE srv_range{};
         srv_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        srv_range.NumDescriptors = 1;
+        srv_range.NumDescriptors = 2;
         srv_range.BaseShaderRegister = 0;
 
         D3D12_DESCRIPTOR_RANGE uav_range{};
@@ -367,7 +397,7 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
 
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        hd.NumDescriptors = kStagingSlots * 3;
+        hd.NumDescriptors = kStagingSlots * 4;
         hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
         if (FAILED(g_dx12.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_dx12.cs_heap)))) return false;
 
@@ -406,14 +436,14 @@ bool ensure_pipeline(IDXGISwapChain* swap) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
                 uavd.Format = DXGI_FORMAT_R8_UNORM;
                 uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                D3D12_CPU_DESCRIPTOR_HANDLE h_uav{base_cpu.ptr + (s * 3 + 1) * g_dx12.srv_uav_inc};
+                D3D12_CPU_DESCRIPTOR_HANDLE h_uav{base_cpu.ptr + (s * 4 + 2) * g_dx12.srv_uav_inc};
                 g_dx12.device->CreateUnorderedAccessView(g_dx12.out_gray_tex.Get(), nullptr, &uavd, h_uav);
             }
             if (g_dx12.out_rgba_tex) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uavd{};
                 uavd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
                 uavd.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                D3D12_CPU_DESCRIPTOR_HANDLE h_uav{base_cpu.ptr + (s * 3 + 2) * g_dx12.srv_uav_inc};
+                D3D12_CPU_DESCRIPTOR_HANDLE h_uav{base_cpu.ptr + (s * 4 + 3) * g_dx12.srv_uav_inc};
                 g_dx12.device->CreateUnorderedAccessView(g_dx12.out_rgba_tex.Get(), nullptr, &uavd, h_uav);
             }
         }
@@ -501,6 +531,11 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
     const bool want_depth = (cfg && cfg->depth_enabled != 0);
     const uint32_t mode = cfg ? static_cast<uint32_t>(cfg->depth_mode) : static_cast<uint32_t>(DepthMode::Rgb24Lossless);
     bool captured_depth = false;
+    uint32_t depth_src_w = 0, depth_src_h = 0, depth_src_fmt = 0;
+    uint32_t capture_flags = kCaptureFlagNone;
+    if (g_dx12.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM || g_dx12.bb_format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+        capture_flags |= kCaptureFlagHdrSwapchain;
+    }
 
     std::vector<DepthCandidate> ranked;
     {
@@ -519,13 +554,24 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
         }
         ID3D12Resource* src_tex = src_tex_ref.Get();
         bool using_snap = false;
+        bool prefer_snap = false;
         if (g_dx12.clear_snap_valid_this_frame && g_dx12.clear_snap_key == cand.key && g_dx12.clear_snap_tex) {
+            std::lock_guard tlock(g_track_mutex);
+            prefer_snap = g_dx12.heuristic.prefer_clear_snap(cand.key);
+        }
+        if (prefer_snap) {
             src_tex = g_dx12.clear_snap_tex.Get();
             using_snap = true;
         }
 
         if (src_tex) {
             const D3D12_RESOURCE_DESC td = src_tex->GetDesc();
+            depth_src_w = static_cast<uint32_t>(td.Width);
+            depth_src_h = td.Height;
+            depth_src_fmt = static_cast<uint32_t>(td.Format);
+            if (using_snap) capture_flags |= kCaptureFlagClearSnapUsed;
+            if (td.SampleDesc.Count > 1) capture_flags |= kCaptureFlagMsaaDepth;
+            if (depth_src_w != g_dx12.width || depth_src_h != g_dx12.height) capture_flags |= kCaptureFlagResMismatch;
             const DXGI_FORMAT srv_fmt = to_srv_depth_format(td.Format);
             const bool multisampled = td.SampleDesc.Count > 1;
             ID3D12PipelineState* pso = (multisampled && g_dx12.cs_pso_msaa) ? g_dx12.cs_pso_msaa.Get() : g_dx12.cs_pso.Get();
@@ -606,10 +652,79 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
                     srvd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                     if (!multisampled) srvd.Texture2D.MipLevels = 1;
                     g_dx12.device->CreateShaderResourceView(slot_copy.Get(), &srvd,
-                                                            D3D12_CPU_DESCRIPTOR_HANDLE{cpu_base.ptr + (write_slot * 3) * g_dx12.srv_uav_inc});
+                                                            D3D12_CPU_DESCRIPTOR_HANDLE{cpu_base.ptr + (write_slot * 4) * g_dx12.srv_uav_inc});
+
+                    bool composite_post = false;
+                    uint32_t post_draws = 0;
+                    {
+                        std::lock_guard tlock(g_track_mutex);
+                        post_draws = g_dx12.heuristic.draws_after_clear(cand.key);
+                    }
+                    ID3D12Resource* live_tex = src_tex_ref.Get();
+                    if (using_snap && live_tex && post_draws > 0 && std::isfinite(g_dx12.observed_clear_depth)) {
+                        const D3D12_RESOURCE_DESC ltd = live_tex->GetDesc();
+                        const DXGI_FORMAT post_fmt = to_srv_depth_format(ltd.Format);
+                        if (post_fmt != DXGI_FORMAT_UNKNOWN && ltd.Width == td.Width && ltd.Height == td.Height &&
+                            ltd.SampleDesc.Count == td.SampleDesc.Count) {
+                            auto& post_copy = g_dx12.post_copy_tex[write_slot];
+                            if (!post_copy || g_dx12.post_copy_w[write_slot] != static_cast<uint32_t>(ltd.Width) ||
+                                g_dx12.post_copy_h[write_slot] != ltd.Height || g_dx12.post_copy_samples[write_slot] != ltd.SampleDesc.Count ||
+                                g_dx12.post_copy_fmt[write_slot] != ltd.Format) {
+                                post_copy = create_default_tex(
+                                    g_dx12.device.Get(), static_cast<uint32_t>(ltd.Width), ltd.Height,
+                                    to_typeless_depth(ltd.Format), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST,
+                                    ltd.SampleDesc.Count);
+                                if (post_copy) {
+                                    g_dx12.post_copy_w[write_slot] = static_cast<uint32_t>(ltd.Width);
+                                    g_dx12.post_copy_h[write_slot] = ltd.Height;
+                                    g_dx12.post_copy_samples[write_slot] = ltd.SampleDesc.Count;
+                                    g_dx12.post_copy_fmt[write_slot] = ltd.Format;
+                                }
+                            } else {
+                                D3D12_RESOURCE_BARRIER bp = make_transition(post_copy.Get(),
+                                                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                                                            D3D12_RESOURCE_STATE_COPY_DEST);
+                                cl->ResourceBarrier(1, &bp);
+                            }
+                            if (post_copy) {
+                                D3D12_RESOURCE_STATES live_state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                                {
+                                    std::lock_guard tlock(g_track_mutex);
+                                    if (auto it_s = g_res_state.find(live_tex); it_s != g_res_state.end()) live_state = it_s->second;
+                                }
+                                if (live_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                                    D3D12_RESOURCE_BARRIER b_l = make_transition(live_tex, live_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                                    cl->ResourceBarrier(1, &b_l);
+                                }
+                                D3D12_TEXTURE_COPY_LOCATION pdst{post_copy.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+                                D3D12_TEXTURE_COPY_LOCATION psrc{live_tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {0}};
+                                cl->CopyTextureRegion(&pdst, 0, 0, 0, &psrc, nullptr);
+                                if (live_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                                    D3D12_RESOURCE_BARRIER brest[2]{
+                                        make_transition(live_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, live_state),
+                                        make_transition(post_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                                    };
+                                    cl->ResourceBarrier(2, brest);
+                                } else {
+                                    D3D12_RESOURCE_BARRIER bs = make_transition(post_copy.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                                    cl->ResourceBarrier(1, &bs);
+                                }
+                                D3D12_SHADER_RESOURCE_VIEW_DESC psrvd = srvd;
+                                psrvd.Format = post_fmt;
+                                g_dx12.device->CreateShaderResourceView(post_copy.Get(), &psrvd,
+                                                                        D3D12_CPU_DESCRIPTOR_HANDLE{cpu_base.ptr + (write_slot * 4 + 1) * g_dx12.srv_uav_inc});
+                                composite_post = true;
+                            }
+                        }
+                    }
+                    if (!composite_post) {
+                        g_dx12.device->CreateShaderResourceView(slot_copy.Get(), &srvd,
+                                                                D3D12_CPU_DESCRIPTOR_HANDLE{cpu_base.ptr + (write_slot * 4 + 1) * g_dx12.srv_uav_inc});
+                    }
 
                     const auto p = make_depth_convert_params(g_dx12.width, g_dx12.height,
-                                                             static_cast<uint32_t>(td.Width), td.Height, mode, cfg, &cand.region);
+                                                             static_cast<uint32_t>(td.Width), td.Height, mode, cfg, &cand.region,
+                                                             composite_post, g_dx12.observed_clear_depth);
 
                     ID3D12DescriptorHeap* heaps[] = {g_dx12.cs_heap.Get()};
                     cl->SetDescriptorHeaps(1, heaps);
@@ -617,8 +732,8 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
                     cl->SetPipelineState(pso);
                     cl->SetComputeRoot32BitConstants(0, sizeof(p) / 4, &p, 0);
                     const auto gpu_base = g_dx12.cs_heap->GetGPUDescriptorHandleForHeapStart();
-                    cl->SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{gpu_base.ptr + (write_slot * 3) * g_dx12.srv_uav_inc});
-                    cl->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{gpu_base.ptr + (write_slot * 3 + 1) * g_dx12.srv_uav_inc});
+                    cl->SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE{gpu_base.ptr + (write_slot * 4) * g_dx12.srv_uav_inc});
+                    cl->SetComputeRootDescriptorTable(2, D3D12_GPU_DESCRIPTOR_HANDLE{gpu_base.ptr + (write_slot * 4 + 2) * g_dx12.srv_uav_inc});
                     cl->Dispatch((g_dx12.width + 15) / 16, (g_dx12.height + 15) / 16, 1);
 
                     const uint32_t bpp = (mode == static_cast<uint32_t>(DepthMode::Gray8)) ? 1 : 4;
@@ -653,7 +768,9 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
 
     const uint32_t depth_bpp = captured_depth ? ((mode == static_cast<uint32_t>(DepthMode::Gray8)) ? 1u : 4u) : 0u;
     g_dx12.slots.mark_queued(write_slot, now_qpc, generation, preview_only, mode, capture_color,
-                             captured_depth, depth_bpp, g_dx12.bb_format == DXGI_FORMAT_R8G8B8A8_UNORM);
+                             captured_depth, depth_bpp, g_dx12.bb_format == DXGI_FORMAT_R8G8B8A8_UNORM,
+                             g_dx12.frame_idx, depth_src_w, depth_src_h, depth_src_fmt,
+                             g_dx12.observed_clear_depth, capture_flags);
 }
 
 void record_overlay_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuf, uint32_t write_slot,
@@ -818,7 +935,7 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num
                         if (pb.is_depth_write) {
                             const uintptr_t key = reinterpret_cast<uintptr_t>(pb.res);
                             g_known_depth_res[key] = pb.res;
-                            g_dx12.heuristic.record_draw(key, pb.width, pb.height, sw, sh);
+                            g_dx12.heuristic.record_bind(key, pb.width, pb.height, sw, sh);
                         }
                     }
                     it->second.clear();
@@ -906,9 +1023,69 @@ void STDMETHODCALLTYPE hkResourceBarrier(ID3D12GraphicsCommandList* cmd, UINT nu
     oResourceBarrier(cmd, num_barriers, barriers);
 }
 
+void flush_tl_draws_locked() {
+    if (g_tl_draw_count == 0 || !g_tl_draw_cmd) {
+        g_tl_draw_count = 0;
+        return;
+    }
+    const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
+    const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
+    const uint32_t count = g_tl_draw_count;
+    ID3D12GraphicsCommandList* cmd = g_tl_draw_cmd;
+    g_tl_draw_count = 0;
+    if (sw > 0) {
+        auto it = g_cmdlist_bound_depth.find(cmd);
+        if (it != g_cmdlist_bound_depth.end() && it->second.key) {
+            g_dx12.heuristic.record_draws(it->second.key, count, it->second.width, it->second.height, sw, sh);
+        }
+    }
+}
+
+inline void record_dx12_draw(ID3D12GraphicsCommandList* cmd) {
+    if (g_in_dx12_internal || unload_requested().load(std::memory_order_relaxed) || !cmd) return;
+    if (g_tl_draw_cmd == cmd) {
+        if (g_tl_draw_count < 100000) ++g_tl_draw_count;
+    } else {
+        if (g_tl_draw_count > 0) {
+            std::lock_guard lock(g_track_mutex);
+            flush_tl_draws_locked();
+        }
+        g_tl_draw_cmd = cmd;
+        g_tl_draw_count = 1;
+    }
+}
+
+HRESULT STDMETHODCALLTYPE hkCmdClose(ID3D12GraphicsCommandList* cmd) {
+    DetourScope detour;
+    if (!g_in_dx12_internal && !unload_requested().load(std::memory_order_acquire) && g_tl_draw_count > 0 && g_tl_draw_cmd == cmd) {
+        std::lock_guard lock(g_track_mutex);
+        flush_tl_draws_locked();
+    }
+    return oCmdClose(cmd);
+}
+
+void STDMETHODCALLTYPE hkDrawInstanced12(ID3D12GraphicsCommandList* cmd, UINT vc, UINT ic, UINT sv, UINT si) {
+    DetourScope detour;
+    record_dx12_draw(cmd);
+    oDrawInstanced12(cmd, vc, ic, sv, si);
+}
+
+void STDMETHODCALLTYPE hkDrawIndexedInstanced12(ID3D12GraphicsCommandList* cmd, UINT ic_per, UINT ic, UINT si, INT bv, UINT sinst) {
+    DetourScope detour;
+    record_dx12_draw(cmd);
+    oDrawIndexedInstanced12(cmd, ic_per, ic, si, bv, sinst);
+}
+
+void STDMETHODCALLTYPE hkExecuteIndirect12(ID3D12GraphicsCommandList* cmd, ID3D12CommandSignature* sig, UINT max_cnt,
+                                           ID3D12Resource* arg_buf, UINT64 arg_off, ID3D12Resource* cnt_buf, UINT64 cnt_off) {
+    DetourScope detour;
+    record_dx12_draw(cmd);
+    oExecuteIndirect12(cmd, sig, max_cnt, arg_buf, arg_off, cnt_buf, cnt_off);
+}
+
 void STDMETHODCALLTYPE hkRSSetViewports(ID3D12GraphicsCommandList* cmd, UINT count, const D3D12_VIEWPORT* viewports) {
     DetourScope detour;
-    if (!unload_requested().load(std::memory_order_acquire) && cmd &&
+    if (!g_in_dx12_internal && !unload_requested().load(std::memory_order_acquire) && cmd &&
         g_atomic_width.load(std::memory_order_acquire) > 0 && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         std::lock_guard lock(g_track_mutex);
         const DepthRegion region = (count >= 1 && viewports)
@@ -916,8 +1093,8 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D12GraphicsCommandList* cmd, UINT cou
             : DepthRegion{};
         g_cmdlist_viewports[cmd] = region;
         auto it_d = g_cmdlist_bound_depth.find(cmd);
-        if (it_d != g_cmdlist_bound_depth.end() && it_d->second) {
-            g_dx12.heuristic.set_region(it_d->second, region);
+        if (it_d != g_cmdlist_bound_depth.end() && it_d->second.key) {
+            g_dx12.heuristic.set_region(it_d->second.key, region);
         }
     }
     oRSSetViewports(cmd, count, viewports);
@@ -927,22 +1104,24 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D12GraphicsCommandList* cmd, UINT
                                           const D3D12_CPU_DESCRIPTOR_HANDLE* rtvs, BOOL single_handle,
                                           const D3D12_CPU_DESCRIPTOR_HANDLE* dsv) {
     DetourScope detour;
-    if (!unload_requested().load(std::memory_order_acquire)) {
+    if (!g_in_dx12_internal && !unload_requested().load(std::memory_order_acquire)) {
         const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
         const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
         if (dsv && dsv->ptr && sw > 0) {
             std::lock_guard lock(g_track_mutex);
+            flush_tl_draws_locked();
             auto it = g_dsv_map.find(dsv->ptr);
             if (it != g_dsv_map.end() && it->second.resource) {
                 const auto rd = it->second.resource->GetDesc();
                 const uintptr_t key = reinterpret_cast<uintptr_t>(it->second.resource.Get());
-                g_cmdlist_bound_depth[cmd] = key;
-                g_dx12.heuristic.record_draw(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
+                g_cmdlist_bound_depth[cmd] = {key, static_cast<uint32_t>(rd.Width), rd.Height};
+                g_dx12.heuristic.record_bind(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
                 auto it_vp = g_cmdlist_viewports.find(cmd);
                 if (it_vp != g_cmdlist_viewports.end()) g_dx12.heuristic.set_region(key, it_vp->second);
             }
         } else if (cmd) {
             std::lock_guard lock(g_track_mutex);
+            flush_tl_draws_locked();
             g_cmdlist_bound_depth.erase(cmd);
         }
     }
@@ -955,19 +1134,26 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
     DetourScope detour;
     const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
     const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
-    if (!unload_requested().load(std::memory_order_acquire) && (flags & D3D12_CLEAR_FLAG_DEPTH) && dsv.ptr && sw > 0) {
+    if (!g_in_dx12_internal && !unload_requested().load(std::memory_order_acquire) && (flags & D3D12_CLEAR_FLAG_DEPTH) && dsv.ptr && sw > 0) {
         std::lock_guard lock(g_mutex);
         ComPtr<ID3D12Resource> res_ref;
         std::vector<DepthCandidate> ranked;
+        bool should_snap = false;
+        uint64_t target_key = 0;
         {
             std::lock_guard tlock(g_track_mutex);
+            flush_tl_draws_locked();
             auto it = g_dsv_map.find(dsv.ptr);
             if (it != g_dsv_map.end() && it->second.resource) {
                 res_ref = it->second.resource;
                 ranked = g_dx12.heuristic.ranked_candidates();
+                const uintptr_t key = reinterpret_cast<uintptr_t>(res_ref.Get());
+                target_key = active_depth_key_for_clear(ranked, g_dx12.depth_sel);
+                if (target_key == key) {
+                    should_snap = g_dx12.heuristic.should_snapshot_before_clear(key, 1);
+                }
                 const auto rd = res_ref->GetDesc();
-                g_dx12.heuristic.record_clear(reinterpret_cast<uintptr_t>(res_ref.Get()),
-                                              static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
+                g_dx12.heuristic.record_clear(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
             }
         }
         if (res_ref && g_dx12.device && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -975,12 +1161,11 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
             ID3D12Resource* res = res_ref.Get();
             const auto rd = res->GetDesc();
             const uintptr_t key = reinterpret_cast<uintptr_t>(res);
-            const uint64_t target_key = active_depth_key_for_clear(ranked, g_dx12.depth_sel);
-            bool has_enough_draws = false;
-            for (const auto& c : ranked) {
-                if (c.key == target_key) { has_enough_draws = (c.draw_calls >= 5); break; }
+            if (target_key == key || target_key == 0) {
+                g_dx12.observed_clear_depth = depth;
+                write_observed_clear_depth(g_config_view.get(), depth);
             }
-            if (target_key == key && has_enough_draws) {
+            if (should_snap) {
                 const DXGI_FORMAT typeless = to_typeless_depth(rd.Format);
                 if (g_dx12.clear_snap_tex) {
                     const auto snap = g_dx12.clear_snap_tex->GetDesc();
@@ -998,11 +1183,22 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
                         rd.SampleDesc.Count);
                 }
                 if (g_dx12.clear_snap_tex) {
-                    D3D12_RESOURCE_BARRIER b1 = make_transition(res, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    oResourceBarrier(cmd, 1, &b1);
+                    D3D12_RESOURCE_STATES cur_state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+                    {
+                        std::lock_guard tlock(g_track_mutex);
+                        if (auto it_s = g_res_state.find(res); it_s != g_res_state.end()) {
+                            cur_state = it_s->second;
+                        }
+                    }
+                    if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                        D3D12_RESOURCE_BARRIER b1 = make_transition(res, cur_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        oResourceBarrier(cmd, 1, &b1);
+                    }
                     cmd->CopyResource(g_dx12.clear_snap_tex.Get(), res);
-                    D3D12_RESOURCE_BARRIER b2 = make_transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
-                    oResourceBarrier(cmd, 1, &b2);
+                    if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+                        D3D12_RESOURCE_BARRIER b2 = make_transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, cur_state);
+                        oResourceBarrier(cmd, 1, &b2);
+                    }
                     g_dx12.clear_snap_key = key;
                     g_dx12.clear_snap_valid_this_frame = true;
                 }
@@ -1059,7 +1255,8 @@ void dx12_on_present(IDXGISwapChain* swap) {
     const auto decision = decide_capture(cfg, g_ipc_ring, free_slot < kStagingSlots && slot_fence_ready,
                                          now_qpc, g_dx12.qpc_freq, g_dx12.cadence);
     const bool can_capture = decision.capture_now();
-    const bool can_overlay = (cfg && cfg->overlay_enabled != 0) && slot_fence_ready &&
+    const bool can_overlay = (cfg && cfg->overlay_enabled != 0) &&
+                             slot_fence_ready &&
                              (free_slot < kStagingSlots || !g_dx12.slots.slots[write_slot].pending);
     if (can_capture || can_overlay) {
         ComPtr<IDXGISwapChain3> swap3;
@@ -1069,6 +1266,11 @@ void dx12_on_present(IDXGISwapChain* swap) {
             bb_idx = swap3->GetCurrentBackBufferIndex();
         }
         if (SUCCEEDED(swap->GetBuffer(bb_idx, IID_PPV_ARGS(&backbuf)))) {
+            struct InternalScope {
+                bool prev = g_in_dx12_internal;
+                InternalScope() { g_in_dx12_internal = true; }
+                ~InternalScope() { g_in_dx12_internal = prev; }
+            } internal_scope;
             if (FAILED(g_dx12.cmd_alloc[write_slot]->Reset()) ||
                 FAILED(g_dx12.cmd_list->Reset(g_dx12.cmd_alloc[write_slot].Get(), nullptr))) return;
 
@@ -1193,10 +1395,14 @@ bool install_dx12_hooks() {
     MH_CreateHook(dev_vt[21], reinterpret_cast<void*>(hkCreateDepthStencilView), reinterpret_cast<void**>(&oCreateDepthStencilView));
     MH_CreateHook(dev_vt[23], reinterpret_cast<void*>(hkCopyDescriptors), reinterpret_cast<void**>(&oCopyDescriptors));
     MH_CreateHook(dev_vt[24], reinterpret_cast<void*>(hkCopyDescriptorsSimple), reinterpret_cast<void**>(&oCopyDescriptorsSimple));
+    MH_CreateHook(cmd_vt[9], reinterpret_cast<void*>(hkCmdClose), reinterpret_cast<void**>(&oCmdClose));
+    MH_CreateHook(cmd_vt[12], reinterpret_cast<void*>(hkDrawInstanced12), reinterpret_cast<void**>(&oDrawInstanced12));
+    MH_CreateHook(cmd_vt[13], reinterpret_cast<void*>(hkDrawIndexedInstanced12), reinterpret_cast<void**>(&oDrawIndexedInstanced12));
     MH_CreateHook(cmd_vt[21], reinterpret_cast<void*>(hkRSSetViewports), reinterpret_cast<void**>(&oRSSetViewports));
     MH_CreateHook(cmd_vt[26], reinterpret_cast<void*>(hkResourceBarrier), reinterpret_cast<void**>(&oResourceBarrier));
     MH_CreateHook(cmd_vt[46], reinterpret_cast<void*>(hkOMSetRenderTargets), reinterpret_cast<void**>(&oOMSetRenderTargets));
     MH_CreateHook(cmd_vt[47], reinterpret_cast<void*>(hkClearDepthStencilView), reinterpret_cast<void**>(&oClearDepthStencilView));
+    MH_CreateHook(cmd_vt[59], reinterpret_cast<void*>(hkExecuteIndirect12), reinterpret_cast<void**>(&oExecuteIndirect12));
     return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
 }
 
