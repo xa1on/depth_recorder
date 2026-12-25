@@ -56,6 +56,14 @@ enum ControlId : int {
     IDC_BTN_LOG_CLEAR = 139,
     IDC_BTN_LOG_COPY = 140,
     IDC_BTN_LOG_OPEN = 141,
+    IDC_CHK_DEV_MODE = 142,
+    IDC_LBL_DEV_WARN = 143,
+    IDC_EDIT_SHARDS_DIR = 144,
+    IDC_BTN_BROWSE_SHARDS = 145,
+    IDC_CHK_AUTOPACK = 146,
+    IDC_PRG_AUTOPACK = 147,
+    IDC_LBL_PACK_STATUS = 148,
+    IDC_CHK_AUTODELETE_RAW = 149,
 };
 
 constexpr int kHotkeyRecordId = 1;
@@ -74,9 +82,11 @@ struct UiContext {
     RecorderAppState* app = nullptr;
     HWND hwnd = nullptr;
     HFONT font = nullptr;
+    HFONT bold_font = nullptr;
     std::vector<ProcessEntry> procs;
     std::vector<HWND> capture_ctrls;
     std::vector<HWND> settings_ctrls;
+    std::vector<HWND> dev_ctrls;
     std::vector<HWND> log_ctrls;
     std::vector<TargetWindow> listed_windows;
     SwapchainTarget manual_target;
@@ -86,6 +96,8 @@ struct UiContext {
     uint32_t committed_quality = 85;
     bool vulkan_layer_missing = false;
     uint64_t log_version = 0;
+    int last_pack_pct = -1;
+    std::wstring last_pack_status;
 };
 
 void populate_processes(UiContext* ctx) {
@@ -113,7 +125,7 @@ void refresh_log_box(UiContext* ctx, bool force_bottom = false) {
     if (!ctx || !ctx->app) return;
     ctx->app->log.drain_shared(ctx->app->config_view.get());
     HWND tab = GetDlgItem(ctx->hwnd, IDC_TAB_MAIN);
-    if (!tab || TabCtrl_GetCurSel(tab) != 2) return;
+    if (!tab || TabCtrl_GetCurSel(tab) != 3) return;
     HWND edit = GetDlgItem(ctx->hwnd, IDC_EDIT_LOG);
     if (!edit) return;
 
@@ -149,8 +161,26 @@ void refresh_log_box(UiContext* ctx, bool force_bottom = false) {
 void switch_tab(UiContext* ctx, int tab_idx) {
     for (HWND h : ctx->capture_ctrls) ShowWindow(h, tab_idx == 0 ? SW_SHOW : SW_HIDE);
     for (HWND h : ctx->settings_ctrls) ShowWindow(h, tab_idx == 1 ? SW_SHOW : SW_HIDE);
-    for (HWND h : ctx->log_ctrls) ShowWindow(h, tab_idx == 2 ? SW_SHOW : SW_HIDE);
-    if (tab_idx == 2) refresh_log_box(ctx, true);
+    for (HWND h : ctx->dev_ctrls) ShowWindow(h, tab_idx == 2 ? SW_SHOW : SW_HIDE);
+    for (HWND h : ctx->log_ctrls) ShowWindow(h, tab_idx == 3 ? SW_SHOW : SW_HIDE);
+    if (tab_idx == 3) refresh_log_box(ctx, true);
+}
+
+void rebuild_depth_mode_combo(UiContext* ctx) {
+    HWND mode_cb = GetDlgItem(ctx->hwnd, IDC_MODE_COMBO);
+    if (!mode_cb) return;
+    SharedConfig* cfg = ctx->app->config_view.get();
+    LONG cur = cfg ? cfg->depth_mode : 0;
+    if (!ctx->app->dev_mode && cur == static_cast<LONG>(DepthMode::RawFloat32)) cur = 0;
+    SendMessageW(mode_cb, CB_RESETCONTENT, 0, 0);
+    SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Gray8 (H.264 MP4)"));
+    SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ColorPhase (H.264 MP4, Lossy-Safe)"));
+    SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RGB24 Lossless (UtVideo MKV, 16.7M)"));
+    if (ctx->app->dev_mode) {
+        SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Raw Float32 ML (Zstd DRD + 4:4:4 MKV)"));
+    }
+    const LONG max_idx = ctx->app->dev_mode ? 3 : 2;
+    SendMessageW(mode_cb, CB_SETCURSEL, std::clamp<LONG>(cur, 0, max_idx), 0);
 }
 
 UINT hk_mods_to_win32(BYTE hk_mods) {
@@ -226,6 +256,9 @@ void run_auto_config(UiContext* ctx, bool use_preview = true) {
     CheckDlgButton(ctx->hwnd, IDC_CHK_REVZ, next.reversed_z ? BST_CHECKED : BST_UNCHECKED);
     set_z_controls(ctx->hwnd, next.z_near, next.z_far);
     sync_ui_to_config(ctx);
+    ctx->app->log.write("UI", "Auto-config (backend=%ld preview=%d): linearize=%d rev_z=%d near=%.3f far=%.1f",
+                        cfg->active_backend, use_preview ? 1 : 0, next.linearize ? 1 : 0,
+                        next.reversed_z ? 1 : 0, next.z_near, next.z_far);
 }
 
 void sync_ui_to_config(UiContext* ctx) {
@@ -241,10 +274,15 @@ void sync_ui_to_config(UiContext* ctx) {
 
     wchar_t dir_buf[MAX_PATH]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_OUTDIR), dir_buf, MAX_PATH);
+    wchar_t shards_buf[MAX_PATH]{};
+    GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_SHARDS_DIR), shards_buf, MAX_PATH);
     wchar_t ff_buf[512]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_EDIT_FFMPEG), ff_buf, 512);
 
     const bool drop_dead = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DROP_DEAD) == BST_CHECKED;
+    const bool dev_mode = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DEV_MODE) == BST_CHECKED;
+    const bool auto_pack = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTOPACK) == BST_CHECKED;
+    const bool auto_del = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTODELETE_RAW) == BST_CHECKED;
     wchar_t fpsbuf[16]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_RECFPS_COMBO), fpsbuf, 16);
     uint32_t new_fps = 0;
@@ -259,14 +297,19 @@ void sync_ui_to_config(UiContext* ctx) {
         std::lock_guard lock(ctx->app->recording.mutex);
         old_fps = ctx->app->recording_fps;
         if (dir_buf[0]) ctx->app->output_dir = dir_buf;
+        if (shards_buf[0]) ctx->app->shards_dir = shards_buf;
         extra_changed = (ctx->app->extra_ffmpeg_flags != ff_buf);
         ctx->app->extra_ffmpeg_flags = ff_buf;
         ctx->app->drop_dead_frames = drop_dead;
+        ctx->app->dev_mode = dev_mode;
+        ctx->app->auto_pack_ml = auto_pack;
+        ctx->app->auto_delete_raw_clip = auto_del;
         if (new_fps) ctx->app->recording_fps = new_fps;
     }
     if (new_fps) InterlockedExchange(&cfg->target_rec_fps, static_cast<LONG>(new_fps));
 
-    const LRESULT mode_idx = SendMessageW(GetDlgItem(ctx->hwnd, IDC_MODE_COMBO), CB_GETCURSEL, 0, 0);
+    LRESULT mode_idx = SendMessageW(GetDlgItem(ctx->hwnd, IDC_MODE_COMBO), CB_GETCURSEL, 0, 0);
+    if (!dev_mode && mode_idx == static_cast<LRESULT>(DepthMode::RawFloat32)) mode_idx = 0;
     if (mode_idx >= 0 && mode_idx <= 3) {
         InterlockedExchange(&cfg->depth_mode, static_cast<LONG>(mode_idx));
         InterlockedExchange(&cfg->ml_capture_mode, mode_idx == static_cast<LRESULT>(DepthMode::RawFloat32) ? 1 : 0);
@@ -436,8 +479,33 @@ void update_status(UiContext* ctx) {
                          IDC_CHK_LINEAR, IDC_CHK_REVZ, IDC_EDIT_ZNEAR, IDC_EDIT_ZFAR, IDC_SLIDER_ZNEAR,
                          IDC_SLIDER_ZFAR, IDC_BTN_AUTOCONFIG, IDC_RECFPS_COMBO, IDC_MODE_COMBO, IDC_CHK_DEPTH,
                          IDC_EDIT_OUTDIR, IDC_BTN_BROWSE, IDC_SLIDER_QUAL, IDC_CHK_OVERLAY, IDC_CORNER_COMBO,
-                         IDC_CHK_PREVIEW, IDC_HK_RECORD, IDC_BTN_APPLY_HK, IDC_CHK_DROP_DEAD, IDC_EDIT_FFMPEG, IDC_CHK_VK_LAYER}) {
+                         IDC_CHK_PREVIEW, IDC_HK_RECORD, IDC_BTN_APPLY_HK, IDC_CHK_DROP_DEAD, IDC_EDIT_FFMPEG,
+                         IDC_CHK_VK_LAYER, IDC_CHK_DEV_MODE}) {
         EnableWindow(GetDlgItem(ctx->hwnd, id), !active);
+    }
+    const bool dev_on = app.dev_mode;
+    const bool autopack_on = dev_on && app.auto_pack_ml;
+    EnableWindow(GetDlgItem(ctx->hwnd, IDC_EDIT_SHARDS_DIR), !active && dev_on);
+    EnableWindow(GetDlgItem(ctx->hwnd, IDC_BTN_BROWSE_SHARDS), !active && dev_on);
+    EnableWindow(GetDlgItem(ctx->hwnd, IDC_CHK_AUTOPACK), !active && dev_on);
+    EnableWindow(GetDlgItem(ctx->hwnd, IDC_CHK_AUTODELETE_RAW), !active && autopack_on);
+
+    {
+        int pct = 0;
+        std::wstring pack_status;
+        {
+            std::lock_guard plock(app.autopack.mutex);
+            pct = app.autopack.progress_pct;
+            pack_status = app.autopack.status_text;
+        }
+        if (pct != ctx->last_pack_pct) {
+            ctx->last_pack_pct = pct;
+            SendMessageW(GetDlgItem(ctx->hwnd, IDC_PRG_AUTOPACK), PBM_SETPOS, static_cast<WPARAM>(pct), 0);
+        }
+        if (pack_status != ctx->last_pack_status) {
+            ctx->last_pack_status = pack_status;
+            SetWindowTextW(GetDlgItem(ctx->hwnd, IDC_LBL_PACK_STATUS), pack_status.c_str());
+        }
     }
     const bool process_selected = SendMessageW(GetDlgItem(ctx->hwnd, IDC_PROC_COMBO), CB_GETCURSEL, 0, 0) >= 0;
     EnableWindow(GetDlgItem(ctx->hwnd, IDC_BTN_ATTACH), !active && process_selected);
@@ -483,6 +551,10 @@ void refresh_windows(UiContext* ctx) {
             InterlockedIncrement(&cfg->capture_generation);
             std::lock_guard lock(ctx->app->preview_mutex);
             ctx->app->preview_bgra.clear();
+            if (selected >= 0 && current != windows.end()) {
+                ctx->app->log.write("UI", "Target window selected: [%ld] %ux%u (windows=%zu)",
+                                    selected, current->width, current->height, windows.size());
+            }
         }
     }
     if (windows == ctx->listed_windows && selected == previous && ctx->selected_target == previous_target) return;
@@ -521,10 +593,31 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             load_settings_ini(*ctx->app, ctx->app->config_view.get());
             ctx->committed_quality = ctx->app->h264_quality.load();
             SharedConfig* cfg = ctx->app->config_view.get();
+            {
+                wchar_t exe_buf[MAX_PATH]{};
+                GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+                const auto exe_dir = std::filesystem::path(exe_buf).parent_path();
+                std::error_code ec;
+                const bool has_ffmpeg = !VideoEncoder::find_ffmpeg().empty();
+                const bool has_packer = std::filesystem::is_regular_file(exe_dir / L"drd_packer.exe", ec);
+                ctx->app->log.write("UI", "Config: dev=%d mode=%ld fps=%u depth=%ld qual=%u%% drop_dead=%d autopack=%d autodel=%d",
+                                    ctx->app->dev_mode ? 1 : 0, cfg ? cfg->depth_mode : 0L, ctx->app->recording_fps,
+                                    cfg ? cfg->depth_enabled : 1L, ctx->app->h264_quality.load(),
+                                    ctx->app->drop_dead_frames ? 1 : 0, ctx->app->auto_pack_ml ? 1 : 0,
+                                    ctx->app->auto_delete_raw_clip ? 1 : 0);
+                ctx->app->log.write("UI", "Tools: ffmpeg=%s drd_packer=%s vk_implicit_layer=%d",
+                                    has_ffmpeg ? "ok" : "MISSING", has_packer ? "ok" : "missing",
+                                    is_vulkan_implicit_layer_registered() ? 1 : 0);
+                ctx->app->log.write_w("UI", L"Output dir: " + ctx->app->output_dir);
+                if (ctx->app->dev_mode) ctx->app->log.write_w("UI", L"Shards dir: " + ctx->app->shards_dir);
+            }
 
             NONCLIENTMETRICSW ncm{sizeof(ncm)};
             SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0);
             ctx->font = CreateFontIndirectW(&ncm.lfMessageFont);
+            LOGFONTW bold_lf = ncm.lfMessageFont;
+            bold_lf.lfWeight = FW_BOLD;
+            ctx->bold_font = CreateFontIndirectW(&bold_lf);
 
             HWND tab = add_ctrl(hwnd, ctx->font, WC_TABCONTROLW, L"", 0, 8, 6, 614, 280, IDC_TAB_MAIN);
             TCITEMW tie{};
@@ -533,8 +626,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             TabCtrl_InsertItem(tab, 0, &tie);
             tie.pszText = const_cast<wchar_t*>(L"Settings");
             TabCtrl_InsertItem(tab, 1, &tie);
-            tie.pszText = const_cast<wchar_t*>(L"Log");
+            tie.pszText = const_cast<wchar_t*>(L"Dev");
             TabCtrl_InsertItem(tab, 2, &tie);
+            tie.pszText = const_cast<wchar_t*>(L"Log");
+            TabCtrl_InsertItem(tab, 3, &tie);
 
             auto cap = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
                 HWND c = add_ctrl(hwnd, ctx->font, cls, text, style, x, y + 26, w, h, id);
@@ -587,12 +682,8 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             set(L"BUTTON", L"Browse...", 0, 544, 12, 70, 24, IDC_BTN_BROWSE);
 
             set(L"STATIC", L"Depth mode:", 0, 14, 48, 105, 20, 0);
-            HWND mode_cb = set(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 125, 44, 255, 120, IDC_MODE_COMBO);
-            SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Gray8 (H.264 MP4)"));
-            SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"ColorPhase (H.264 MP4, Lossy-Safe)"));
-            SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"RGB24 Lossless (UtVideo MKV, 16.7M)"));
-            SendMessageW(mode_cb, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Raw Float32 ML (Zstd DRD + 4:4:4 MKV)"));
-            SendMessageW(mode_cb, CB_SETCURSEL, cfg ? cfg->depth_mode : 0, 0);
+            set(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 125, 44, 255, 120, IDC_MODE_COMBO);
+            rebuild_depth_mode_combo(ctx);
 
             HWND c_vk = set(L"BUTTON", L"Vulkan Implicit Layer (Attach)", BS_AUTOCHECKBOX | WS_TABSTOP, 392, 46, 222, 22, IDC_CHK_VK_LAYER);
             SendMessageW(c_vk, BM_SETCHECK, is_vulkan_implicit_layer_registered() ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -639,6 +730,32 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             set(L"STATIC", L"Extra FFmpeg:", 0, 14, 219, 105, 20, 0);
             set(L"EDIT", ctx->app->extra_ffmpeg_flags.c_str(), WS_BORDER | ES_AUTOHSCROLL, 125, 216, 489, 22, IDC_EDIT_FFMPEG);
 
+            // --- Dev Tab (Persistent via depth_recorder.ini) ---
+            auto dev = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
+                HWND c = add_ctrl(hwnd, ctx->font, cls, text, style, x, y + 26, w, h, id);
+                ctx->dev_ctrls.push_back(c);
+                return c;
+            };
+            HWND c_dev = dev(L"BUTTON", L"Enable Developer Mode", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 16, 175, 22, IDC_CHK_DEV_MODE);
+            SendMessageW(c_dev, BM_SETCHECK, ctx->app->dev_mode ? BST_CHECKED : BST_UNCHECKED, 0);
+            HWND lbl_warn = dev(L"STATIC", L"TYPICAL USERS DO NOT NEED THIS", 0, 198, 18, 405, 20, IDC_LBL_DEV_WARN);
+            if (ctx->bold_font) SendMessageW(lbl_warn, WM_SETFONT, reinterpret_cast<WPARAM>(ctx->bold_font), TRUE);
+
+            dev(L"STATIC", L"Shards Folder:", 0, 14, 52, 100, 20, 0);
+            dev(L"EDIT", ctx->app->shards_dir.c_str(), WS_BORDER | ES_AUTOHSCROLL, 125, 49, 412, 22, IDC_EDIT_SHARDS_DIR);
+            dev(L"BUTTON", L"Browse...", 0, 544, 48, 70, 24, IDC_BTN_BROWSE_SHARDS);
+
+            HWND c_ap = dev(L"BUTTON", L"Auto-pack ML clips after recording", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 88, 280, 22, IDC_CHK_AUTOPACK);
+            SendMessageW(c_ap, BM_SETCHECK, ctx->app->auto_pack_ml ? BST_CHECKED : BST_UNCHECKED, 0);
+            HWND prg = dev(PROGRESS_CLASSW, L"", PBS_SMOOTH, 14, 116, 600, 20, IDC_PRG_AUTOPACK);
+            SendMessageW(prg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+            SendMessageW(prg, PBM_SETPOS, 0, 0);
+            dev(L"STATIC", L"Idle", 0, 14, 140, 600, 20, IDC_LBL_PACK_STATUS);
+
+            HWND c_del = dev(L"BUTTON", L"Auto-delete raw clip folder once packing completes", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 174, 360, 22, IDC_CHK_AUTODELETE_RAW);
+            SendMessageW(c_del, BM_SETCHECK, ctx->app->auto_delete_raw_clip ? BST_CHECKED : BST_UNCHECKED, 0);
+            dev(L"STATIC", L"Deletes raw clip only after drd_packer exits cleanly with >= 1 valid micro-clip.", 0, 34, 198, 575, 20, 0);
+
             // --- Log Tab ---
             auto log_ctrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
                 HWND c = add_ctrl(hwnd, ctx->font, cls, text, style, x, y + 26, w, h, id);
@@ -668,6 +785,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             RegisterHotKey(hwnd, kHotkeyRecordId, ctx->app->hotkey_record_mod, ctx->app->hotkey_record_vk);
             SetTimer(hwnd, kTimerId, 200, nullptr);
             return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            if (reinterpret_cast<HWND>(lp) == GetDlgItem(hwnd, IDC_LBL_DEV_WARN)) {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, RGB(180, 30, 30));
+                SetBkMode(hdc, TRANSPARENT);
+                return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+            }
+            break;
         }
         case WM_HSCROLL: {
             if (is_active(recording_status(*ctx->app))) return 0;
@@ -751,11 +877,18 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
             } else if (id == IDC_BTN_OPEN) {
                 std::wstring folder;
+                std::wstring shards;
                 {
                     std::lock_guard lock(ctx->app->recording.mutex);
                     folder = ctx->app->recording.folder;
+                    shards = ctx->app->shards_dir;
                 }
-                if (!folder.empty()) ShellExecuteW(hwnd, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                std::error_code ec;
+                if (!folder.empty() && std::filesystem::exists(folder, ec)) {
+                    ShellExecuteW(hwnd, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                } else if (!shards.empty() && std::filesystem::exists(shards, ec)) {
+                    ShellExecuteW(hwnd, L"open", shards.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                }
             } else if (id == IDC_BTN_LAUNCH) {
                 wchar_t file[MAX_PATH]{};
                 OPENFILENAMEW ofn{sizeof(ofn)};
@@ -767,11 +900,15 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (GetOpenFileNameW(&ofn)) {
                     DWORD pid = 0;
                     std::wstring err;
+                    ctx->app->log.write_w("UI", L"Launching EXE: " + std::wstring(file));
                     if (ctx->app->config_view.get()->target_pid > 0) InterlockedIncrement(&ctx->app->config_view.get()->unload_seq);
                     set_target(ctx, 0);
                     if (!launch_and_inject(file, ctx->app->hook_dll_path, pid, &err)) {
+                        ctx->app->log.write_w("UI", L"Launch failed: " + (err.empty() ? L"launch_and_inject failed" : err));
                         set_target(ctx, -1);
                         MessageBoxW(hwnd, err.empty() ? L"Failed to launch target executable." : err.c_str(), L"Depth Recorder", MB_ICONERROR);
+                    } else {
+                        ctx->app->log.write("UI", "Launched & injected PID %lu", pid);
                     }
                 }
             } else if (id == IDC_BTN_BROWSE) {
@@ -788,12 +925,40 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     CoTaskMemFree(pidl);
                 }
+            } else if (id == IDC_BTN_BROWSE_SHARDS) {
+                BROWSEINFOW bi{};
+                bi.hwndOwner = hwnd;
+                bi.lpszTitle = L"Select Shards Output Folder";
+                bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+                if (PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi)) {
+                    wchar_t path[MAX_PATH]{};
+                    if (SHGetPathFromIDListW(pidl, path)) {
+                        SetWindowTextW(GetDlgItem(hwnd, IDC_EDIT_SHARDS_DIR), path);
+                        sync_ui_to_config(ctx);
+                        save_settings_ini(*ctx->app, ctx->app->config_view.get());
+                    }
+                    CoTaskMemFree(pidl);
+                }
+            } else if (id == IDC_CHK_DEV_MODE) {
+                const bool dev_on = IsDlgButtonChecked(hwnd, IDC_CHK_DEV_MODE) == BST_CHECKED;
+                {
+                    std::lock_guard lock(ctx->app->recording.mutex);
+                    ctx->app->dev_mode = dev_on;
+                }
+                rebuild_depth_mode_combo(ctx);
+                sync_ui_to_config(ctx);
+                save_settings_ini(*ctx->app, ctx->app->config_view.get());
+                update_status(ctx);
+                ctx->app->log.write("UI", "Developer Mode %s (depth_mode=%ld)",
+                                    dev_on ? "enabled" : "disabled",
+                                    ctx->app->config_view.get() ? ctx->app->config_view.get()->depth_mode : 0L);
             } else if (id == IDC_BTN_RECORD) {
                 toggle_recording(ctx);
             } else if (id == IDC_BTN_CYCLE_DEPTH) {
                 if (auto* cfg = ctx->app->config_view.get()) {
                     InterlockedIncrement(&cfg->cycle_depth_seq);
                     InterlockedIncrement(&cfg->capture_generation);
+                    ctx->app->log.write("UI", "Cycle depth buffer requested (candidates=%ld)", cfg->candidate_depth_count);
                 }
             } else if (id == IDC_BTN_APPLY_HK) {
                 sync_ui_to_config(ctx);
@@ -812,7 +977,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (auto* cfg = ctx->app->config_view.get()) {
                     set_z_controls(hwnd, read_z_near(cfg), read_z_far(cfg));
                 }
-            } else if ((id == IDC_EDIT_OUTDIR || id == IDC_EDIT_FFMPEG) && code == EN_KILLFOCUS) {
+            } else if ((id == IDC_EDIT_OUTDIR || id == IDC_EDIT_SHARDS_DIR || id == IDC_EDIT_FFMPEG) && code == EN_KILLFOCUS) {
                 sync_ui_to_config(ctx);
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if (id == IDC_RECFPS_COMBO && code == CBN_SELCHANGE) {
@@ -827,9 +992,17 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if ((id == IDC_RECFPS_COMBO && code == CBN_KILLFOCUS) ||
                        ((id == IDC_MODE_COMBO || id == IDC_CORNER_COMBO) && code == CBN_SELCHANGE) ||
                        id == IDC_CHK_DEPTH || id == IDC_CHK_LINEAR ||
-                       id == IDC_CHK_REVZ || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD) {
+                       id == IDC_CHK_REVZ || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD ||
+                       id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW) {
                 sync_ui_to_config(ctx);
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
+                update_status(ctx);
+                if (id == IDC_MODE_COMBO || id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW || id == IDC_CHK_DEPTH) {
+                    auto* cfg = ctx->app->config_view.get();
+                    ctx->app->log.write("UI", "Settings updated: mode=%ld depth=%ld autopack=%d autodel=%d",
+                                        cfg ? cfg->depth_mode : 0L, cfg ? cfg->depth_enabled : 1L,
+                                        ctx->app->auto_pack_ml ? 1 : 0, ctx->app->auto_delete_raw_clip ? 1 : 0);
+                }
             } else if (id == IDC_CHK_VK_LAYER) {
                 const bool want = IsDlgButtonChecked(hwnd, IDC_CHK_VK_LAYER) == BST_CHECKED;
                 if (!set_vulkan_implicit_layer_registered(want)) {
@@ -905,11 +1078,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            sync_ui_to_config(ctx);
             stop_recording(*ctx->app);
             save_settings_ini(*ctx->app, ctx->app->config_view.get());
             KillTimer(hwnd, kTimerId);
             UnregisterHotKey(hwnd, kHotkeyRecordId);
             if (ctx->font) DeleteObject(ctx->font);
+            if (ctx->bold_font) DeleteObject(ctx->bold_font);
             ctx->app->running.store(false);
             PostQuitMessage(0);
             return 0;
@@ -921,7 +1096,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int run_win32_ui(HINSTANCE hInstance, RecorderAppState& app) {
-    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_HOTKEY_CLASS | ICC_BAR_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES | ICC_TAB_CLASSES | ICC_HOTKEY_CLASS | ICC_BAR_CLASSES | ICC_PROGRESS_CLASS};
     InitCommonControlsEx(&icc);
 
     WNDCLASSEXW wc{sizeof(wc)};

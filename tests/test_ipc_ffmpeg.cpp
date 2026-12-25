@@ -6,6 +6,7 @@
 #include "recorder/encoder.h"
 #include "recorder/frame_inbox.h"
 #include "recorder/logger.h"
+#include "recorder/settings_ini.h"
 #include "recorder/timeline.h"
 
 #include <bit>
@@ -568,6 +569,37 @@ void test_preview_extent() {
         }
         std::error_code ec;
         std::filesystem::remove(bad_drd, ec);
+    }
+
+    // Regression: Dev mode settings persist via INI and Dev-off clamps hidden RawFloat32 ML mode to Gray8.
+    {
+        const auto ini_path = (std::filesystem::temp_directory_path() /
+            (L"dr_dev_ini_" + std::to_wstring(GetCurrentProcessId()) + L".ini")).wstring();
+        dr::RecorderAppState s1;
+        dr::SharedConfig c1{};
+        s1.dev_mode = true;
+        s1.auto_pack_ml = true;
+        s1.auto_delete_raw_clip = true;
+        s1.shards_dir = L"C:\\custom_shards";
+        c1.depth_mode = static_cast<LONG>(dr::DepthMode::RawFloat32);
+        dr::save_settings_ini(s1, &c1, ini_path);
+
+        dr::RecorderAppState s2;
+        dr::SharedConfig c2{};
+        dr::load_settings_ini(s2, &c2, ini_path);
+        CHECK(s2.dev_mode && s2.auto_pack_ml && s2.auto_delete_raw_clip);
+        CHECK(s2.shards_dir == L"C:\\custom_shards");
+        CHECK(c2.depth_mode == static_cast<LONG>(dr::DepthMode::RawFloat32) && c2.ml_capture_mode == 1);
+
+        // Turning Dev Mode off while INI still had DepthMode=3 must clamp back to Gray8 (0) and ml_capture_mode=0.
+        s1.dev_mode = false;
+        dr::save_settings_ini(s1, &c1, ini_path);
+        dr::RecorderAppState s3;
+        dr::SharedConfig c3{};
+        dr::load_settings_ini(s3, &c3, ini_path);
+        CHECK(!s3.dev_mode && c3.depth_mode == 0 && c3.ml_capture_mode == 0);
+        std::error_code ec;
+        std::filesystem::remove(ini_path, ec);
     }
 }
 

@@ -113,7 +113,7 @@ private:
             file_.flush();
         }
         lines_.emplace_back(stamped);
-        while (lines_.size() > 400) lines_.pop_front();
+        while (lines_.size() > 1000) lines_.pop_front();
         ++version_;
     }
 

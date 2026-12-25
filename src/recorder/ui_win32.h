@@ -4,8 +4,11 @@
 #include "encoder.h"
 #include "logger.h"
 #include <atomic>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 #include <windows.h>
 
@@ -27,23 +30,39 @@ struct RecordingControl {
     FrameHeader preview_profile{};
 };
 
+struct AutoPackState {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::deque<std::pair<std::wstring, bool>> queue; // (clip_folder, delete_raw_on_success)
+    bool stop = false;
+    bool packing = false;
+    int progress_pct = 0; // 0..100
+    std::wstring status_text = L"Idle";
+    HANDLE active_process = nullptr;
+};
+
 struct RecorderAppState {
     SharedConfigView config_view;
     IpcRing ring;
     VideoEncoder encoder;
     RecorderLog log;
     std::wstring output_dir = L".\\recordings";
+    std::wstring shards_dir = L".\\shards";
     std::wstring hook_dll_path;
     std::wstring extra_ffmpeg_flags;
     uint32_t recording_fps = 60;
     bool drop_dead_frames = false;
     bool ml_capture = false;
+    bool dev_mode = false;
+    bool auto_pack_ml = false;
+    bool auto_delete_raw_clip = false;
     std::string game_name_override;
     std::atomic<uint32_t> h264_quality{85};
     UINT hotkey_record_vk = VK_F9;
     UINT hotkey_record_mod = 0;
     std::atomic<bool> running{true};
     RecordingControl recording;
+    AutoPackState autopack;
     std::atomic<LONG> ready_generation{-1};
     std::atomic<LONG> encoder_ready_generation{-1};
     std::atomic<LONG> encoder_failed_generation{-1};

@@ -87,9 +87,10 @@ bool accept_preview(RecorderAppState& app, SharedConfig& cfg, const FrameHeader&
         }
         profile = hdr;
         InterlockedExchange(&cfg.preview_pair_generation, hdr.capture_generation);
-        app.log.write("REC", "Preview ready: %ux%u color=%s depth=%u mode=%u gen=%ld",
+        app.log.write("REC", "Preview ready: %ux%u color=%s depth=%u mode=%u depth_src=%ux%u fmt=%u clear=%.4g flags=0x%X gen=%ld",
                       hdr.width, hdr.height, hdr.color_is_rgba ? "RGBA" : "BGRA",
-                      hdr.has_depth, hdr.depth_mode, hdr.capture_generation);
+                      hdr.has_depth, hdr.depth_mode, hdr.depth_src_width, hdr.depth_src_height,
+                      hdr.depth_src_format, hdr.clear_depth_value, hdr.capture_flags, hdr.capture_generation);
         return true;
     }
     if (same) return true;
@@ -180,9 +181,15 @@ void write_recording(RecorderAppState& app, FrameInbox& inbox, const RecordingRe
     const bool no_dups = request.drop_dead_frames || ml_mode;
     if (!app.discard_output) {
         if (!app.encoder.start(format.width, format.height, settings)) {
+            app.log.write_w("ENC", L"Encoder start failed: " + app.encoder.error());
             finish_recording(app, inbox, false, app.encoder.error());
             return;
         }
+        app.log.write("ENC", "Started %s %ux%u @ %u fps (codec=%s depth=%d depth_src=%ux%u fmt=%u clear=%.4g flags=0x%X)",
+                      ml_mode ? "ML" : "video", format.width, format.height, settings.fps,
+                      app.encoder.prepared_codec().c_str(), settings.depth_enabled ? 1 : 0,
+                      format.depth_src_width, format.depth_src_height, format.depth_src_format,
+                      format.clear_depth_value, format.capture_flags);
     }
     const auto first = frame->header;
     RecordingTimeline timeline(first.qpc_timestamp, frequency, request.settings.fps);
@@ -379,6 +386,17 @@ void write_recording(RecorderAppState& app, FrameInbox& inbox, const RecordingRe
     InterlockedExchange(&cfg->recording_activity, static_cast<LONG>(RecordingActivity::Normal));
     enter_saving();
     if (!app.discard_output) ok = app.encoder.stop(ok, reason) && ok;
+    const double dur_s = (last_written > first.qpc_timestamp && frequency > 0)
+        ? static_cast<double>(last_written - first.qpc_timestamp) / static_cast<double>(frequency)
+        : 0.0;
+    const uint64_t uniq = app.unique_written_pairs.load();
+    const double eff_fps = (dur_s > 0.0 && uniq > 1) ? static_cast<double>(uniq - 1) / dur_s : 0.0;
+    const double game_fps = (dur_s > 0.0 && cfg) ? static_cast<double>(cfg->presented_frames) / dur_s : 0.0;
+    app.log.write("REC", "Clip summary: %.2fs | written=%llu unique=%llu | rec=%.2f fps | game=%.1f fps | drops=%ld inbox_full=%llu | codec=%s",
+                  dur_s, static_cast<unsigned long long>(written), static_cast<unsigned long long>(uniq),
+                  eff_fps, game_fps, cfg ? cfg->dropped_frames : 0L,
+                  static_cast<unsigned long long>(app.inbox_full_pairs.load()),
+                  app.encoder.prepared_codec().c_str());
     InterlockedExchange(&cfg->actual_rec_fps_x10, 0);
     finish_recording(app, inbox, ok, app.discard_output ? reason : app.encoder.error(),
                      app.discard_output ? L"" : app.encoder.last_folder());
@@ -409,9 +427,12 @@ void prepare_selected_window(RecorderAppState& app) {
     settings.ml_capture = app.ml_capture || settings.depth_mode == DepthMode::RawFloat32;
     const bool ready = app.encoder.prepare(profile.width, profile.height, settings);
     if (ready) {
-        app.log.write("ENC", "Encoder prepared: %ux%u @ %u fps (depth=%u mode=%u)",
-                      profile.width, profile.height, settings.fps, settings.depth_enabled ? 1u : 0u,
-                      static_cast<uint32_t>(settings.depth_mode));
+        app.log.write("ENC", "Encoder prepared: %ux%u @ %u fps (codec=%s depth=%u mode=%u ml=%d)",
+                      profile.width, profile.height, settings.fps,
+                      app.encoder.prepared_codec().c_str(),
+                      settings.depth_enabled ? 1u : 0u,
+                      static_cast<uint32_t>(settings.depth_mode),
+                      settings.ml_capture ? 1 : 0);
     } else {
         app.log.write_w("ENC", L"Encoder prepare failed: " + app.encoder.error());
     }
@@ -461,8 +482,12 @@ void ring_consumer_loop(RecorderAppState& app, FrameInbox& inbox) {
                             packet->depth.assign(payload + hdr.color_bytes, payload + hdr.color_bytes + hdr.depth_bytes);
                             inbox.push(std::move(packet));
                         } else {
-                            app.inbox_full_pairs.fetch_add(1, std::memory_order_relaxed);
+                            const uint64_t full_cnt = app.inbox_full_pairs.fetch_add(1, std::memory_order_relaxed) + 1;
                             InterlockedIncrement(&cfg->dropped_frames);
+                            if (full_cnt == 1 || (full_cnt % 30) == 0) {
+                                app.log.write("WARN", "FrameInbox full (total_inbox_drops=%llu gen=%ld)",
+                                              static_cast<unsigned long long>(full_cnt), hdr.capture_generation);
+                            }
                         }
                     }
                 }
@@ -508,12 +533,211 @@ void finish_recording(RecorderAppState& app, FrameInbox& inbox, bool success,
     InterlockedExchange(&app.config_view.get()->recording, 0);
     // Keep the current clip active until its queued frames have been released.
     inbox.clear();
-    std::lock_guard lock(app.recording.mutex);
-    app.recording.status = success ? RecordingStatus::Saved : RecordingStatus::Failed;
-    app.recording.message = std::move(message);
-    app.recording.folder = std::move(folder);
-    app.log.write_w("REC", std::wstring(success ? L"Recording saved: " : L"Recording failed: ") +
-                    (app.recording.folder.empty() ? app.recording.message : app.recording.folder));
+    std::wstring pack_folder;
+    {
+        std::lock_guard lock(app.recording.mutex);
+        app.recording.status = success ? RecordingStatus::Saved : RecordingStatus::Failed;
+        app.recording.message = std::move(message);
+        app.recording.folder = std::move(folder);
+        app.log.write_w("REC", std::wstring(success ? L"Recording saved: " : L"Recording failed: ") +
+                        (app.recording.folder.empty() ? app.recording.message : app.recording.folder));
+        if (success && app.dev_mode && app.auto_pack_ml && !app.recording.folder.empty()) {
+            pack_folder = app.recording.folder;
+        }
+    }
+    if (!pack_folder.empty()) {
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(std::filesystem::path(pack_folder) / L"clip_meta.json", ec)) {
+            enqueue_autopack(app, pack_folder);
+        }
+    }
+}
+
+void enqueue_autopack(RecorderAppState& app, const std::wstring& clip_folder) {
+    bool delete_raw = false;
+    {
+        std::lock_guard rlock(app.recording.mutex);
+        delete_raw = app.dev_mode && app.auto_pack_ml && app.auto_delete_raw_clip;
+    }
+    {
+        std::lock_guard lock(app.autopack.mutex);
+        if (app.autopack.stop) return;
+        app.autopack.queue.emplace_back(clip_folder, delete_raw);
+        if (!app.autopack.packing) {
+            app.autopack.progress_pct = 0;
+            app.autopack.status_text = L"Queued: " + std::filesystem::path(clip_folder).filename().wstring();
+        }
+    }
+    app.autopack.cv.notify_one();
+}
+
+void stop_autopack(RecorderAppState& app) {
+    HANDLE proc = nullptr;
+    {
+        std::lock_guard lock(app.autopack.mutex);
+        app.autopack.stop = true;
+        app.autopack.queue.clear();
+        proc = app.autopack.active_process;
+    }
+    if (proc) TerminateProcess(proc, 1);
+    app.autopack.cv.notify_all();
+}
+
+void autopack_loop(RecorderAppState& app) {
+    wchar_t exe_path[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    const auto packer_exe = std::filesystem::path(exe_path).parent_path() / L"drd_packer.exe";
+
+    while (true) {
+        std::wstring clip_folder;
+        bool delete_raw = false;
+        size_t remaining_queued = 0;
+        {
+            std::unique_lock lock(app.autopack.mutex);
+            app.autopack.cv.wait(lock, [&] { return app.autopack.stop || !app.autopack.queue.empty(); });
+            if (app.autopack.stop) break;
+            clip_folder = std::move(app.autopack.queue.front().first);
+            delete_raw = app.autopack.queue.front().second;
+            app.autopack.queue.pop_front();
+            remaining_queued = app.autopack.queue.size();
+            app.autopack.packing = true;
+            app.autopack.progress_pct = 0;
+            app.autopack.status_text = L"Starting packer for " + std::filesystem::path(clip_folder).filename().wstring() + L"\u2026";
+        }
+
+        const std::wstring clip_name = std::filesystem::path(clip_folder).filename().wstring();
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(packer_exe, ec)) {
+            app.log.write_w("PACK", L"Auto-pack skipped: drd_packer.exe not found at " + packer_exe.wstring());
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.packing = false;
+            app.autopack.progress_pct = 0;
+            app.autopack.status_text = L"Error: drd_packer.exe missing beside depth_recorder.exe";
+            continue;
+        }
+
+        std::wstring shards_dir;
+        {
+            std::lock_guard rlock(app.recording.mutex);
+            shards_dir = app.shards_dir;
+        }
+        if (shards_dir.empty()) shards_dir = (std::filesystem::path(exe_path).parent_path() / L"shards").wstring();
+        std::filesystem::create_directories(std::filesystem::path(shards_dir), ec);
+
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE read_h = nullptr, write_h = nullptr;
+        if (!CreatePipe(&read_h, &write_h, &sa, 64 * 1024)) {
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.packing = false;
+            app.autopack.status_text = L"Error: failed to create packer pipe";
+            continue;
+        }
+        SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0);
+
+        std::wstring cmd = L"\"" + packer_exe.wstring() + L"\" pack \"" + clip_folder + L"\" --out \"" + shards_dir + L"\"";
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = write_h;
+        si.hStdError = write_h;
+        si.hStdInput = nullptr;
+
+        PROCESS_INFORMATION pi{};
+        const BOOL launched = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(write_h);
+        if (!launched) {
+            CloseHandle(read_h);
+            app.log.write_w("PACK", L"Auto-pack failed to launch drd_packer.exe for " + clip_name);
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.packing = false;
+            app.autopack.status_text = L"Error: failed to launch drd_packer.exe";
+            continue;
+        }
+        CloseHandle(pi.hThread);
+        {
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.active_process = pi.hProcess;
+        }
+        app.log.write_w("PACK", L"Auto-packing " + clip_name + L" -> " + shards_dir);
+
+        std::string line_buf;
+        char chunk[1024];
+        DWORD got = 0;
+        size_t last_enc_done = 0;
+        while (ReadFile(read_h, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+            line_buf.append(chunk, got);
+            size_t nl = 0;
+            while ((nl = line_buf.find('\n')) != std::string::npos) {
+                std::string line = line_buf.substr(0, nl);
+                line_buf.erase(0, nl + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+
+                int pct = 0;
+                unsigned long long e_wins = 0, q_wins = 0, done_f = 0, tot_f = 0;
+                if (std::sscanf(line.c_str(), "PROGRESS %d %llu %llu %llu %llu",
+                                &pct, &e_wins, &q_wins, &done_f, &tot_f) == 5) {
+                    last_enc_done = static_cast<size_t>(e_wins);
+                    std::wstring st = L"Packing " + clip_name + L" (" + std::to_wstring(std::clamp(pct, 0, 100)) + L"%)";
+                    if (q_wins > 0) {
+                        st += L" \u2014 " + std::to_wstring(e_wins) + L"/" + std::to_wstring(q_wins) + L" clips";
+                    } else if (tot_f > 0) {
+                        st += L" \u2014 " + std::to_wstring(done_f) + L"/" + std::to_wstring(tot_f) + L" frames";
+                    }
+                    if (remaining_queued > 0) st += L" (+" + std::to_wstring(remaining_queued) + L" queued)";
+                    std::lock_guard lock(app.autopack.mutex);
+                    app.autopack.progress_pct = std::clamp(pct, 0, 100);
+                    app.autopack.status_text = std::move(st);
+                } else {
+                    app.log.write("PACK", "%s", line.c_str());
+                }
+            }
+        }
+        CloseHandle(read_h);
+
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD exit_code = 1;
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+        CloseHandle(pi.hProcess);
+
+        bool cancelled = false;
+        {
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.active_process = nullptr;
+            cancelled = app.autopack.stop;
+        }
+        if (cancelled) break;
+
+        if (exit_code == 0) {
+            std::wstring final_status;
+            if (delete_raw && last_enc_done > 0) {
+                std::error_code del_ec;
+                std::filesystem::remove_all(std::filesystem::path(clip_folder), del_ec);
+                if (!del_ec) {
+                    app.log.write_w("PACK", L"Auto-deleted raw clip folder: " + clip_folder);
+                    final_status = L"Packed " + clip_name + L" (" + std::to_wstring(last_enc_done) + L" clips) \u2014 raw deleted";
+                } else {
+                    app.log.write_w("PACK", L"Packed OK, but could not delete raw folder: " + clip_folder);
+                    final_status = L"Packed " + clip_name + L" (" + std::to_wstring(last_enc_done) + L" clips) \u2014 delete failed";
+                }
+            } else if (delete_raw && last_enc_done == 0) {
+                app.log.write_w("PACK", L"Packed 0 valid clips for " + clip_name + L" — keeping raw folder to prevent data loss");
+                final_status = L"Packed " + clip_name + L" (0 valid clips) \u2014 kept raw folder";
+            } else {
+                final_status = L"Packed " + clip_name + L" (" + std::to_wstring(last_enc_done) + L" clips)";
+            }
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.packing = false;
+            app.autopack.progress_pct = 100;
+            app.autopack.status_text = std::move(final_status);
+        } else {
+            app.log.write_w("PACK", L"Auto-pack FAILED (rc=" + std::to_wstring(exit_code) + L") for " + clip_name);
+            std::lock_guard lock(app.autopack.mutex);
+            app.autopack.packing = false;
+            app.autopack.progress_pct = 0;
+            app.autopack.status_text = L"Pack failed for " + clip_name + L" (see Log)";
+        }
+    }
 }
 
 void writer_loop(RecorderAppState& app, FrameInbox& inbox, uint64_t max_frames) {
@@ -580,6 +804,12 @@ bool start_recording(RecorderAppState& app, bool require_ready) {
     InterlockedExchange(&cfg->published_pairs, 0);
     InterlockedExchange(&cfg->presented_frames, 0);
     InterlockedExchange(&cfg->recording, 1);
+    app.log.write("REC", "Recording started: fps=%u mode=%u depth=%d ml=%d drop_dead=%d game=%s backend=%s gen=%ld",
+                  state.settings.fps, static_cast<uint32_t>(state.settings.depth_mode),
+                  state.settings.depth_enabled ? 1 : 0, state.settings.ml_capture ? 1 : 0,
+                  state.drop_dead_frames ? 1 : 0,
+                  state.settings.game_exe.empty() ? "(unknown)" : state.settings.game_exe.c_str(),
+                  state.settings.backend_name.c_str(), state.generation);
     return true;
 }
 
@@ -589,6 +819,9 @@ void stop_recording(RecorderAppState& app) {
         app.recording.stop_requested = qpc_now();
         app.recording.status = RecordingStatus::Saving;
         InterlockedExchange(&app.config_view.get()->recording, 0);
+        app.log.write("REC", "Stop requested (written=%llu unique=%llu)",
+                      static_cast<unsigned long long>(app.written_pairs.load()),
+                      static_cast<unsigned long long>(app.unique_written_pairs.load()));
     }
 }
 

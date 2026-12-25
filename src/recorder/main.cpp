@@ -34,6 +34,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     const auto exe_dir = std::filesystem::path(exe_path).parent_path();
     app.hook_dll_path = (exe_dir / L"depth_hook.dll").wstring();
     app.output_dir = (exe_dir / L"recordings").wstring();
+    app.shards_dir = (exe_dir / L"shards").wstring();
     app.log.init((exe_dir / L"depth_recorder.log").wstring());
 
     int argc = 0;
@@ -189,13 +190,16 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
 
     std::thread consumer(dr::ring_consumer_loop, std::ref(app), std::ref(inbox));
     std::thread writer(dr::writer_loop, std::ref(app), std::ref(inbox), 0);
+    std::thread packer(dr::autopack_loop, std::ref(app));
     const int rc = dr::run_win32_ui(hInstance, app);
     dr::stop_recording(app);
+    dr::stop_autopack(app);
     if (auto* cfg = app.config_view.get()) {
         InterlockedExchange(&cfg->recording, 0);
         InterlockedExchange(&cfg->preview_enabled, 0);
     }
     app.running.store(false);
+    packer.join();
     writer.join();
     consumer.join();
     if (auto* cfg = app.config_view.get()) {

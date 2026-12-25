@@ -648,9 +648,14 @@ struct ShardState {
             ++index;
         }
         if (!tar.is_open()) {
-            char name[64]{};
-            std::snprintf(name, sizeof(name), "shard_%05u.tar", index);
-            const fs::path p = out_dir / name;
+            fs::path p;
+            while (true) {
+                char name[64]{};
+                std::snprintf(name, sizeof(name), "shard_%05u.tar", index);
+                p = out_dir / name;
+                if (!fs::exists(p)) break;
+                ++index;
+            }
             if (!tar.open(p.string())) return false;
             written_shards.push_back(p);
         }
@@ -722,9 +727,34 @@ int pack_one_clip(
 
     size_t packed_windows = 0;
     size_t qc_rejected = 0;
+    std::atomic<size_t> enc_done_windows{0};
+    std::atomic<size_t> progress_cursor{0};
+    std::atomic<size_t> progress_queued{0};
+    std::atomic<bool> reading_done{false};
     std::atomic<uint64_t> tot_depth_bytes{0};
     std::atomic<uint64_t> tot_color_bytes{0};
     double t_read_s = 0.0, t_drd_s = 0.0, t_fov_s = 0.0;
+
+    std::mutex prog_mtx;
+    auto emit_progress = [&](bool finished = false) {
+        std::lock_guard lk(prog_mtx);
+        const size_t done_f = progress_cursor.load(std::memory_order_relaxed);
+        const size_t q_wins = progress_queued.load(std::memory_order_relaxed);
+        const size_t e_wins = enc_done_windows.load(std::memory_order_relaxed);
+        int pct = 0;
+        if (finished) {
+            pct = 100;
+        } else if (reading_done.load(std::memory_order_relaxed)) {
+            pct = q_wins ? static_cast<int>(std::min<size_t>(99, 75 + (e_wins * 25) / q_wins)) : 99;
+        } else if (max_stream > 0) {
+            const double rf = std::min(1.0, static_cast<double>(done_f) / static_cast<double>(max_stream));
+            const double ef = q_wins ? std::min(1.0, static_cast<double>(e_wins) / static_cast<double>(q_wins)) : 0.0;
+            pct = std::clamp(static_cast<int>(std::lround(rf * 75.0 + ef * 20.0)), 0, 99);
+        }
+        std::printf("PROGRESS %d %zu %zu %zu %zu\n", pct, e_wins, q_wins, done_f, max_stream);
+        std::fflush(stdout);
+    };
+    emit_progress(false);
 
     // 3-worker async encode pool hides per-micro-clip NVENC process startup latency & overlaps Zstd+NVENC+Tar I/O.
     struct EncJob {
@@ -856,6 +886,8 @@ int pack_one_clip(
                 }
                 tot_color_bytes.fetch_add(color_blob.size(), std::memory_order_relaxed);
                 tot_depth_bytes.fetch_add(csize, std::memory_order_relaxed);
+                enc_done_windows.fetch_add(1, std::memory_order_relaxed);
+                emit_progress(false);
             }
             ZSTD_freeCCtx(w_cctx);
         });
@@ -897,6 +929,7 @@ int pack_one_clip(
         std::sort(bs.begin(), bs.end());
         job.b_med = bs.empty() ? 0.0 : bs[bs.size() / 2];
         job.win_idx = packed_windows++;
+        progress_queued.store(packed_windows, std::memory_order_relaxed);
         t_fov_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
 
         if (!enc_ok.load(std::memory_order_acquire)) return false;
@@ -944,6 +977,8 @@ int pack_one_clip(
         if (actually_read == 0) break;
         incoming.resize(actually_read);
         cursor += actually_read;
+        progress_cursor.store(cursor, std::memory_order_relaxed);
+        emit_progress(false);
 
         // Parallel DRD decompress + fused log16 + QC + disparity
         const auto td0 = std::chrono::steady_clock::now();
@@ -992,9 +1027,12 @@ int pack_one_clip(
         }
     }
 
+    reading_done.store(true, std::memory_order_relaxed);
+    emit_progress(false);
     const bool final_ok = finish_bg_enc();
     for (auto* d : dctxs) ZSTD_freeDCtx(d);
     if (!final_ok) return 1;
+    emit_progress(true);
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
     const size_t packed_frames = packed_windows * static_cast<size_t>(clip_len);

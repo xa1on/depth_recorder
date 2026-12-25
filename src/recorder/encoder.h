@@ -42,6 +42,7 @@ public:
     uint64_t frames_written() const { return frames_written_; }
     const std::wstring& last_folder() const { return last_folder_; }
     const std::wstring& error() const { return error_; }
+    const std::string& prepared_codec() const { return prepared_codec_; }
     const std::wstring& last_color_path() const { return color_path_; }
     const std::wstring& last_depth_path() const { return depth_path_; }
     const std::wstring& last_meta_path() const { return meta_path_; }

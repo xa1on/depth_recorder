@@ -167,10 +167,17 @@ inline bool select_depth_candidate(const std::vector<DepthCandidate>& ranked, Sh
         idx = (idx + static_cast<size_t>(sel.pending_cycles)) % ranked.size();
         sel.pending_cycles = 0;
     }
+    const uint64_t prev_pinned = sel.pinned_key;
     sel.pinned_key = ranked[idx].key;
     sel.selected_index = static_cast<uint32_t>(idx);
     if (cfg) {
         InterlockedExchange(&cfg->selected_depth_index, static_cast<LONG>(sel.selected_index));
+        if (sel.pinned_key != prev_pinned) {
+            const auto& c = ranked[idx];
+            log_push(cfg, "DEPTH", "Selected depth [%zu/%zu] %ux%u draws=%u clears=%u key=0x%llX",
+                     idx + 1, ranked.size(), c.width, c.height, c.draw_calls, c.clears,
+                     static_cast<unsigned long long>(c.key));
+        }
     }
     out_cand = ranked[idx];
     return true;
