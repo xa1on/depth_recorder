@@ -29,30 +29,75 @@ using namespace dr::packer;
 namespace {
 
 // Minimal flat-JSON extractors for our own clip_meta.json and frames.jsonl schemas.
+// Walks JSON tokens so keys embedded inside string values cannot spoof real object keys.
 bool json_find_value(std::string_view json, std::string_view key, std::string_view& out_val) {
-    const std::string pat = "\"" + std::string(key) + "\"";
-    size_t pos = json.find(pat);
-    if (pos == std::string_view::npos) return false;
-    pos = json.find(':', pos + pat.size());
-    if (pos == std::string_view::npos) return false;
-    ++pos;
-    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
-    if (pos >= json.size()) return false;
-    if (json[pos] == '"') {
-        ++pos;
-        size_t end = pos;
-        while (end < json.size() && json[end] != '"') {
-            if (json[end] == '\\' && end + 1 < json.size()) end += 2;
-            else ++end;
+    auto skip_ws = [&](size_t& p) {
+        while (p < json.size() && (json[p] == ' ' || json[p] == '\t' || json[p] == '\r' || json[p] == '\n')) ++p;
+    };
+    auto parse_str = [&](size_t& p, std::string_view& content) -> bool {
+        if (p >= json.size() || json[p] != '"') return false;
+        const size_t start = ++p;
+        while (p < json.size() && json[p] != '"') {
+            if (json[p] == '\\') {
+                if (p + 1 >= json.size()) return false;
+                p += 2;
+            } else {
+                ++p;
+            }
         }
-        out_val = json.substr(pos, end - pos);
+        if (p >= json.size()) return false; // unterminated string
+        content = json.substr(start, p - start);
+        ++p; // consume closing '"'
         return true;
+    };
+
+    size_t pos = 0;
+    int depth = 0;
+    while (pos < json.size()) {
+        const char ch = json[pos];
+        if (ch == '{') { ++depth; ++pos; continue; }
+        if (ch == '}') { if (depth > 0) --depth; ++pos; continue; }
+        if (ch != '"') { ++pos; continue; }
+        std::string_view tok;
+        if (!parse_str(pos, tok)) return false;
+        skip_ws(pos);
+        if (pos >= json.size() || json[pos] != ':') continue;
+        ++pos; // consume ':'
+        skip_ws(pos);
+        if (pos >= json.size()) return false;
+
+        std::string_view val;
+        if (json[pos] == '"') {
+            if (!parse_str(pos, val)) return false;
+        } else if (json[pos] == '{' || json[pos] == '[') {
+            // Skip nested object/array value cleanly while respecting strings.
+            const char open_c = json[pos], close_c = (open_c == '{') ? '}' : ']';
+            int nest = 0;
+            const size_t start = pos;
+            while (pos < json.size()) {
+                if (json[pos] == '"') {
+                    std::string_view ignored;
+                    if (!parse_str(pos, ignored)) return false;
+                    continue;
+                }
+                if (json[pos] == open_c) ++nest;
+                else if (json[pos] == close_c && --nest == 0) { ++pos; break; }
+                ++pos;
+            }
+            val = json.substr(start, pos - start);
+        } else {
+            const size_t start = pos;
+            while (pos < json.size() && json[pos] != ',' && json[pos] != '}' && json[pos] != '\n' && json[pos] != '\r') ++pos;
+            size_t end = pos;
+            while (end > start && (json[end - 1] == ' ' || json[end - 1] == '\t')) --end;
+            val = json.substr(start, end - start);
+        }
+        if (depth == 1 && tok == key) {
+            out_val = val;
+            return true;
+        }
     }
-    size_t end = pos;
-    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') ++end;
-    while (end > pos && (json[end - 1] == ' ' || json[end - 1] == '\t')) --end;
-    out_val = json.substr(pos, end - pos);
-    return true;
+    return false;
 }
 
 std::string json_str(std::string_view json, std::string_view key, std::string def = {}) {
@@ -98,11 +143,14 @@ bool load_clip_info(const fs::path& dir, ClipInfo& out) {
 
     out.game_exe = json_str(mtxt, "game_exe");
     out.backend = json_str(mtxt, "backend");
-    out.width = static_cast<uint32_t>(json_i64(mtxt, "swap_width"));
-    out.height = static_cast<uint32_t>(json_i64(mtxt, "swap_height"));
-    out.target_fps = static_cast<uint32_t>(json_i64(mtxt, "target_fps", 30));
-    out.frames_written = static_cast<uint64_t>(json_i64(mtxt, "frames_written"));
-    out.frames_dropped = static_cast<uint64_t>(json_i64(mtxt, "frames_dropped"));
+    const int64_t w_i64 = json_i64(mtxt, "swap_width");
+    const int64_t h_i64 = json_i64(mtxt, "swap_height");
+    if (w_i64 < 1 || w_i64 > dr::kDrdMaxDim || h_i64 < 1 || h_i64 > dr::kDrdMaxDim) return false;
+    out.width = static_cast<uint32_t>(w_i64);
+    out.height = static_cast<uint32_t>(h_i64);
+    out.target_fps = static_cast<uint32_t>(std::clamp<int64_t>(json_i64(mtxt, "target_fps", 30), 1, 1000));
+    out.frames_written = static_cast<uint64_t>(std::max<int64_t>(0, json_i64(mtxt, "frames_written")));
+    out.frames_dropped = static_cast<uint64_t>(std::max<int64_t>(0, json_i64(mtxt, "frames_dropped")));
     const double cd = json_num(mtxt, "observed_clear_depth", std::numeric_limits<double>::quiet_NaN());
     out.clear_depth = static_cast<float>(cd);
 
@@ -157,19 +205,32 @@ public:
     bool open(const fs::path& path) {
         path_ = path;
         entries_.clear();
-        std::ifstream in(path, std::ios::binary);
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
         if (!in.is_open()) return false;
+        const auto end_pos = in.tellg();
+        if (end_pos < static_cast<std::streamoff>(sizeof(hdr_))) return false;
+        const uint64_t file_size = static_cast<uint64_t>(end_pos);
+        in.seekg(0, std::ios::beg);
         in.read(reinterpret_cast<char*>(&hdr_), sizeof(hdr_));
-        if (!in.good() || std::memcmp(hdr_.magic, "DRD1", 4) != 0 || hdr_.version != 1) return false;
-        const uint32_t expected_ub = hdr_.width * hdr_.height * 4;
+        if (!in.good() || std::memcmp(hdr_.magic, "DRD1", 4) != 0 ||
+            hdr_.version != dr::kDrdVersion || hdr_.pixel_format != dr::kDrdPixelFormatFloat32Le ||
+            hdr_.compression != dr::kDrdCompressionZstdByteShuffle ||
+            hdr_.width == 0 || hdr_.height == 0 ||
+            hdr_.width > dr::kDrdMaxDim || hdr_.height > dr::kDrdMaxDim) {
+            return false;
+        }
+        const uint64_t expected_ub = static_cast<uint64_t>(hdr_.width) * hdr_.height * 4;
         while (true) {
             dr::DrdFrameHeader fh{};
             in.read(reinterpret_cast<char*>(&fh), sizeof(fh));
-            if (in.eof()) break;
-            if (!in.good() || fh.uncompressed_bytes != expected_ub) return false;
-            const uint64_t off = static_cast<uint64_t>(in.tellg());
+            if (in.eof() && in.gcount() == 0) break;
+            if (!in.good() || fh.uncompressed_bytes != expected_ub || fh.compressed_bytes == 0) return false;
+            const auto pos = in.tellg();
+            if (pos < 0) return false;
+            const uint64_t off = static_cast<uint64_t>(pos);
+            if (off + fh.compressed_bytes > file_size) return false;
             entries_.push_back({off, fh.compressed_bytes, fh.uncompressed_bytes});
-            in.seekg(static_cast<std::streamoff>(fh.compressed_bytes), std::ios::cur);
+            in.seekg(static_cast<std::streamoff>(off + fh.compressed_bytes), std::ios::beg);
             if (!in.good()) return false;
         }
         return !entries_.empty();
@@ -421,6 +482,12 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
         std::fprintf(stderr, "Failed to index DRD1 file %s\n", info.drd_path.string().c_str());
         return 1;
     }
+    if (drd.header().width != info.width || drd.header().height != info.height) {
+        std::fprintf(stderr, "Dimension mismatch: clip_meta=%ux%u vs DRD1=%ux%u\n",
+                     info.width, info.height, drd.header().width, drd.header().height);
+        return 1;
+    }
+    fov_stride = std::max(1, fov_stride);
 
     const size_t n_frames = std::min(info.rows.size(), drd.size());
     const bool is_rev = infer_is_reversed_z(info.clear_depth);
@@ -455,10 +522,14 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
     std::vector<ZSTD_DCtx*> dctxs(threads);
     for (unsigned t = 0; t < threads; ++t) dctxs[t] = ZSTD_createDCtx();
 
+    std::atomic<bool> decomp_failed{false};
     parallel_for(all_idx.size(), threads, [&](size_t k, unsigned tid) {
         std::vector<uint8_t> shuf;
         std::vector<float> raw;
-        if (!DrdIndex::decompress_to_f32(dctxs[tid], blobs[k], info.width, info.height, shuf, raw)) return;
+        if (!DrdIndex::decompress_to_f32(dctxs[tid], blobs[k], info.width, info.height, shuf, raw)) {
+            decomp_failed.store(true, std::memory_order_relaxed);
+            return;
+        }
         const size_t fidx = all_idx[k];
         bool need_disp = false;
         for (auto [a, b] : pairs) if (a == fidx || b == fidx) { need_disp = true; break; }
@@ -468,6 +539,10 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
             nullptr, need_disp ? disps[k].data() : nullptr);
     });
     for (auto* d : dctxs) ZSTD_freeDCtx(d);
+    if (decomp_failed.load(std::memory_order_relaxed)) {
+        std::fprintf(stderr, "Failed to decompress one or more DRD1 frames in %s\n", info.drd_path.string().c_str());
+        return 1;
+    }
 
     auto find_slot = [&](size_t fidx) -> size_t {
         auto it = std::lower_bound(all_idx.begin(), all_idx.end(), fidx);
@@ -604,6 +679,11 @@ int pack_one_clip(
     DrdIndex drd;
     if (!drd.open(info.drd_path)) {
         std::fprintf(stderr, "Skip %s: failed to open DRD1\n", clip_dir.string().c_str());
+        return 1;
+    }
+    if (drd.header().width != info.width || drd.header().height != info.height) {
+        std::fprintf(stderr, "Skip %s: dimension mismatch clip_meta=%ux%u vs DRD1=%ux%u\n",
+                     clip_dir.string().c_str(), info.width, info.height, drd.header().width, drd.header().height);
         return 1;
     }
 
@@ -891,7 +971,8 @@ int pack_one_clip(
                 continue;
             }
             const auto& row = info.rows[fr.idx];
-            if (!run_buf.empty() && (row.dropped_since_prev > 0 || row.delta_ms > max_dt)) {
+            if (!run_buf.empty() &&
+                (row.dropped_since_prev > 0 || !std::isfinite(row.delta_ms) || row.delta_ms < 0.0 || row.delta_ms > max_dt)) {
                 run_buf.clear();
             }
             run_buf.push_back(std::move(fr));
@@ -953,10 +1034,10 @@ int main(int argc, char** argv) {
         bool verbose = false;
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
-            if (a == "--qc-stride" && i + 1 < argc) qc_stride = std::atoi(argv[++i]);
-            else if (a == "--fov-pairs" && i + 1 < argc) fov_pairs = std::atoi(argv[++i]);
-            else if (a == "--fov-stride" && i + 1 < argc) fov_stride = std::atoi(argv[++i]);
-            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::max(1, std::atoi(argv[++i])));
+            if (a == "--qc-stride" && i + 1 < argc) qc_stride = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--fov-pairs" && i + 1 < argc) fov_pairs = std::clamp(std::atoi(argv[++i]), 0, 10000);
+            else if (a == "--fov-stride" && i + 1 < argc) fov_stride = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::clamp(std::atoi(argv[++i]), 1, 64));
             else if (a == "-v" || a == "--verbose") verbose = true;
         }
         return cmd_inspect(input_path, qc_stride, fov_pairs, fov_stride, verbose, threads);
@@ -970,13 +1051,16 @@ int main(int argc, char** argv) {
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--out" && i + 1 < argc) out_dir = fs::u8path(argv[++i]);
-            else if (a == "--clip-len" && i + 1 < argc) clip_len = std::max(4, std::atoi(argv[++i]));
-            else if (a == "--clip-stride" && i + 1 < argc) clip_stride = std::max(1, std::atoi(argv[++i]));
-            else if (a == "--shard-mb" && i + 1 < argc) shard_mb = std::max(16.0, std::atof(argv[++i]));
+            else if (a == "--clip-len" && i + 1 < argc) clip_len = std::clamp(std::atoi(argv[++i]), 4, 240);
+            else if (a == "--clip-stride" && i + 1 < argc) clip_stride = std::clamp(std::atoi(argv[++i]), 1, 240);
+            else if (a == "--shard-mb" && i + 1 < argc) {
+                const double v = std::atof(argv[++i]);
+                shard_mb = std::isfinite(v) ? std::clamp(v, 16.0, 4096.0) : 384.0;
+            }
             else if (a == "--zstd-level" && i + 1 < argc) zstd_level = std::clamp(std::atoi(argv[++i]), 1, 19);
-            else if (a == "--fov-step" && i + 1 < argc) fov_step = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--fov-step" && i + 1 < argc) fov_step = std::clamp(std::atoi(argv[++i]), 1, 64);
             else if (a == "--max-windows" && i + 1 < argc) max_windows = std::max(0, std::atoi(argv[++i]));
-            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::max(1, std::atoi(argv[++i])));
+            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::clamp(std::atoi(argv[++i]), 1, 64));
             else if (a == "--software-encoder") software_enc = true;
             else if (a == "--keep-post-clear") mask_post_clear = false;
         }

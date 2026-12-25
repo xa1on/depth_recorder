@@ -463,6 +463,112 @@ void test_preview_extent() {
     CHECK(landscape.width == 240 && landscape.height == 135 && landscape.left == 0 && landscape.top == 52);
     const auto portrait = dr::fit_frame(1080, 1920, 240, 240);
     CHECK(portrait.width == 135 && portrait.height == 240 && portrait.left == 52 && portrait.top == 0);
+    // Regression: RecordingTimeline(0, 0, 0) must not divide by zero.
+    {
+        dr::RecordingTimeline zero_tl(100, 0, 0);
+        CHECK(zero_tl.sample_time(5) >= 100);
+        CHECK(zero_tl.frame_count(200) >= 1);
+    }
+
+    // Regression: fit_frame(0, ...) and FrameFitter on 0-dim / truncated source must not crash or OOB.
+    {
+        const auto z1 = dr::fit_frame(0, 0, 1920, 1080);
+        const auto z2 = dr::fit_frame(1920, 1080, 0, 0);
+        CHECK(z1.width == 0 && z1.height == 0 && z2.width == 0 && z2.height == 0);
+        dr::FrameHeader canvas{};
+        canvas.width = 64; canvas.height = 64;
+        canvas.color_bytes = 64 * 64 * 4; canvas.depth_bytes = 64 * 64 * 4;
+        dr::FrameFitter fitter(canvas);
+        dr::FramePacket bad{};
+        bad.header.width = 0; bad.header.height = 64; bad.header.qpc_timestamp = 77;
+        fitter.fit(bad);
+        CHECK(fitter.for_frame(bad).color.size() == canvas.color_bytes);
+    }
+
+    // Regression: IpcRing::try_peek drops corrupted oversized payload headers safely.
+    {
+        dr::IpcRing r;
+        const std::wstring mn = L"Local\\DepthRecorderRingCorrupt-" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring en = L"Local\\DepthRecorderEvtCorrupt-" + std::to_wstring(GetCurrentProcessId());
+        CHECK(r.open_or_create(true, mn.c_str(), en.c_str()));
+        r.reset_indices();
+        CHECK(r.begin_push(64) != nullptr);
+        dr::FrameHeader bad_h{};
+        bad_h.color_bytes = 0xFFFFFFFFu;
+        bad_h.depth_bytes = 0xFFFFFFFFu;
+        r.commit_push(bad_h);
+        dr::FrameHeader out_h{};
+        CHECK(r.try_peek(out_h) == nullptr);
+        r.close();
+    }
+
+    // Regression: depth_math.h must remain finite and valid on NaN / +/-Inf / non-positive inputs.
+    {
+        const float edge[] = {0.0f, -1.0f, 0.5f, 1e9f,
+                              std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity(),
+                              -std::numeric_limits<float>::infinity()};
+        const std::vector<uint8_t> lumas(64, 128);
+        for (float zn : edge) {
+            for (float zf : edge) {
+                const auto c = dr::compute_auto_depth_config(1, true, true, zn, zf, lumas);
+                CHECK(std::isfinite(c.z_near) && std::isfinite(c.z_far) && c.z_near > 0.0f && c.z_far > c.z_near);
+                const float l = dr::linearize_depth(0.5f, zn, zf, true);
+                CHECK(std::isfinite(l) && l >= 0.0f && l <= 1.0f);
+            }
+        }
+        CHECK(std::isfinite(dr::saturate(std::numeric_limits<float>::quiet_NaN())));
+    }
+
+    // Regression: VideoEncoder::start rejects 0 / oversized dims and 0 fps upfront.
+    {
+        dr::VideoEncoder bad_enc;
+        dr::EncoderSettings s{};
+        s.output_dir = std::filesystem::temp_directory_path().wstring();
+        s.fps = 30;
+        CHECK(!bad_enc.start(0, 64, s));
+        CHECK(!bad_enc.start(20000, 64, s));
+        s.fps = 0;
+        CHECK(!bad_enc.start(64, 64, s));
+    }
+
+    // Regression: read_drd_file rejects zero dims, uint32 overflow, OOM bomb, and truncated headers.
+    {
+        const auto bad_drd = std::filesystem::temp_directory_path() /
+            (L"dr_fuzz_reg_" + std::to_wstring(GetCurrentProcessId()) + L".drd");
+        auto check_reject = [&](const std::vector<uint8_t>& bytes) {
+            {
+                std::ofstream o(bad_drd, std::ios::binary | std::ios::trunc);
+                o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            }
+            dr::DrdFileHeader h{};
+            std::vector<dr::DrdFrameHeader> fhs;
+            std::vector<std::vector<float>> frs;
+            CHECK(!dr::read_drd_file(bad_drd, h, fhs, frs));
+        };
+        // Zero width
+        { dr::DrdFileHeader h{}; h.width = 0; h.height = 64; std::vector<uint8_t> b(sizeof(h)); std::memcpy(b.data(), &h, sizeof(h)); check_reject(b); }
+        // Truncated frame header (12 bytes)
+        { dr::DrdFileHeader h{}; h.width = 64; h.height = 64; std::vector<uint8_t> b(sizeof(h) + 12, 0); std::memcpy(b.data(), &h, sizeof(h)); check_reject(b); }
+        // 65536x65536 uint32 overflow
+        {
+            dr::DrdFileHeader h{}; h.width = 65536; h.height = 65536;
+            dr::DrdFrameHeader fh{}; fh.compressed_bytes = 16; fh.uncompressed_bytes = 0;
+            std::vector<uint8_t> b(sizeof(h) + sizeof(fh) + 16, 0);
+            std::memcpy(b.data(), &h, sizeof(h)); std::memcpy(b.data() + sizeof(h), &fh, sizeof(fh));
+            check_reject(b);
+        }
+        // 2 GB compressed_bytes OOM bomb in 72-byte file
+        {
+            dr::DrdFileHeader h{}; h.width = 64; h.height = 64;
+            dr::DrdFrameHeader fh{}; fh.compressed_bytes = 0x7FFFFFFFu; fh.uncompressed_bytes = 64 * 64 * 4;
+            std::vector<uint8_t> b(sizeof(h) + sizeof(fh) + 16, 0xAB);
+            std::memcpy(b.data(), &h, sizeof(h)); std::memcpy(b.data() + sizeof(h), &fh, sizeof(fh));
+            check_reject(b);
+        }
+        std::error_code ec;
+        std::filesystem::remove(bad_drd, ec);
+    }
 }
 
 void test_encoder(const std::wstring& ffmpeg, const std::filesystem::path& directory) {

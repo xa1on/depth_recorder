@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -37,7 +38,8 @@ inline void render_fps_bitmap(const char* text, bool recording, std::vector<uint
         {' ', {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}},
     };
 
-    const uint32_t len = static_cast<uint32_t>(std::strlen(text));
+    if (!text) text = "";
+    const uint32_t len = static_cast<uint32_t>(std::min<size_t>(std::strlen(text), 64));
     const uint32_t pad = 3;
     const uint32_t scale = 2;
     const uint32_t cw = 6 * scale;

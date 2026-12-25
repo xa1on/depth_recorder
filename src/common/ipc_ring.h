@@ -141,6 +141,11 @@ public:
 
         const uint8_t* src = slot_ptr(r % kRingSlots);
         std::memcpy(&out_hdr, src, sizeof(FrameHeader));
+        if (static_cast<uint64_t>(out_hdr.color_bytes) + out_hdr.depth_bytes >
+            kMaxSlotPayloadBytes - sizeof(FrameHeader)) {
+            ctrl_->read_idx.store(r + 1, std::memory_order_release);
+            return nullptr;
+        }
         return src + sizeof(FrameHeader);
     }
 

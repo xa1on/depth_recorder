@@ -287,6 +287,10 @@ bool VideoEncoder::prepare(uint32_t width, uint32_t height, const EncoderSetting
 
 bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings& settings) {
     if (running_) return false;
+    if (!width || !height || width > kDrdMaxDim || height > kDrdMaxDim || settings.fps == 0) {
+        error_ = L"Invalid recording resolution or FPS.";
+        return false;
+    }
     error_.clear();
     last_folder_.clear();
     meta_path_.clear();

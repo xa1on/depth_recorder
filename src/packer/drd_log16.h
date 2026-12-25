@@ -56,6 +56,9 @@ inline FrameQcResult convert_depth_f32_to_log16_and_qc(
     bool mask_post_clear,
     uint16_t* out_u16,
     float* out_disp_opt = nullptr) {
+    if (!raw_f32 || width == 0 || height == 0) {
+        return {false, 1.0f, 1.0f, 0.0f, 0, "invalid_input"};
+    }
     const size_t n = static_cast<size_t>(width) * height;
     const bool is_rev = infer_is_reversed_z(clear_depth, raw_f32, n);
     const float cd = std::isfinite(clear_depth) ? clear_depth : (is_rev ? 0.0f : 1.0f);
@@ -213,8 +216,10 @@ inline std::vector<std::vector<size_t>> segment_continuous_runs(
     const std::vector<bool>& valid_mask,
     double target_fps,
     double max_gap_mult = 2.5) {
-    const double nominal_dt = 1000.0 / std::max(target_fps, 1.0);
-    const double max_dt = nominal_dt * max_gap_mult;
+    const double safe_fps = (std::isfinite(target_fps) && target_fps > 0.0) ? std::max(target_fps, 1.0) : 30.0;
+    const double safe_mult = (std::isfinite(max_gap_mult) && max_gap_mult > 0.0) ? max_gap_mult : 2.5;
+    const double nominal_dt = 1000.0 / safe_fps;
+    const double max_dt = nominal_dt * safe_mult;
     std::vector<std::vector<size_t>> runs;
     std::vector<size_t> cur;
     const size_t n = std::min(rows.size(), valid_mask.size());
@@ -227,7 +232,8 @@ inline std::vector<std::vector<size_t>> segment_continuous_runs(
             continue;
         }
         const bool is_break = !cur.empty() &&
-            (rows[i].dropped_since_prev > 0 || rows[i].delta_ms > max_dt);
+            (rows[i].dropped_since_prev > 0 || !std::isfinite(rows[i].delta_ms) ||
+             rows[i].delta_ms < 0.0 || rows[i].delta_ms > max_dt);
         if (is_break) {
             runs.push_back(std::move(cur));
             cur.clear();
@@ -253,7 +259,7 @@ public:
     }
 
     bool add_file(std::string_view name, const void* data, size_t size) {
-        if (!out_.is_open() || name.size() >= 100) return false;
+        if (!out_.is_open() || name.empty() || name.size() >= 100 || (size > 0 && !data) || size > 0x1FFFFFFFFULL) return false;
         uint8_t hdr[512]{};
         std::memcpy(hdr + 0, name.data(), name.size());
         std::snprintf(reinterpret_cast<char*>(hdr + 100), 8, "%07o", 0644u);

@@ -33,7 +33,8 @@ public:
 
     void fit(const FramePacket& source) {
         const auto& input = source.header;
-        if (input.width != source_width_ || input.height != source_height_) {
+        if (output_.color.size() != canvas_.color_bytes || output_.depth.size() != canvas_.depth_bytes ||
+            input.width != source_width_ || input.height != source_height_) {
             source_width_ = input.width;
             source_height_ = input.height;
             rect_ = fit_frame(input.width, input.height, canvas_.width, canvas_.height);
@@ -51,6 +52,12 @@ public:
         }
         output_.header = canvas_;
         output_.header.qpc_timestamp = input.qpc_timestamp;
+        const size_t min_color = static_cast<size_t>(input.width) * input.height * 4;
+        const size_t min_depth = static_cast<size_t>(input.width) * input.height * depth_bpp_;
+        if (!rect_.width || !rect_.height || source.color.size() < min_color ||
+            (depth_bpp_ && source.depth.size() < min_depth)) {
+            return;
+        }
         const bool swizzle = input.color_is_rgba != canvas_.color_is_rgba;
         for (uint32_t y = 0; y < rect_.height; ++y) {
             const size_t row = rows_[y];

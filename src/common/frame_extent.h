@@ -13,6 +13,7 @@ struct FitRect {
 };
 
 inline FitRect fit_frame(uint32_t source_width, uint32_t source_height, uint32_t canvas_width, uint32_t canvas_height) {
+    if (!source_width || !source_height || !canvas_width || !canvas_height) return {0, 0, 0, 0};
     const uint64_t lhs = static_cast<uint64_t>(canvas_width) * source_height;
     const uint64_t rhs = static_cast<uint64_t>(canvas_height) * source_width;
     const auto width = lhs <= rhs ? canvas_width : std::max(1u, static_cast<uint32_t>(rhs / source_height));

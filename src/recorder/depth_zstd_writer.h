@@ -18,6 +18,7 @@ namespace dr {
 inline constexpr uint32_t kDrdVersion = 1;
 inline constexpr uint32_t kDrdPixelFormatFloat32Le = 1;
 inline constexpr uint32_t kDrdCompressionZstdByteShuffle = 1;
+inline constexpr uint32_t kDrdMaxDim = 16384;
 
 #pragma pack(push, 1)
 struct DrdFileHeader {
@@ -100,7 +101,7 @@ public:
 
     bool open(const std::wstring& path, uint32_t width, uint32_t height, int level = 1) {
         close();
-        if (!width || !height) return false;
+        if (!width || !height || width > kDrdMaxDim || height > kDrdMaxDim) return false;
 
         file_buf_.resize(4 * 1024 * 1024);
         file_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
@@ -274,27 +275,39 @@ private:
 inline bool read_drd_file(const std::filesystem::path& path, DrdFileHeader& out_header,
                           std::vector<DrdFrameHeader>& out_frame_headers,
                           std::vector<std::vector<float>>& out_frames) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in.is_open()) return false;
+    const auto end_pos = in.tellg();
+    if (end_pos < static_cast<std::streamoff>(sizeof(DrdFileHeader))) return false;
+    const uint64_t file_size = static_cast<uint64_t>(end_pos);
+    in.seekg(0, std::ios::beg);
     in.read(reinterpret_cast<char*>(&out_header), sizeof(out_header));
     if (!in.good() || std::memcmp(out_header.magic, "DRD1", 4) != 0 ||
         out_header.version != kDrdVersion || out_header.pixel_format != kDrdPixelFormatFloat32Le ||
-        out_header.compression != kDrdCompressionZstdByteShuffle) {
+        out_header.compression != kDrdCompressionZstdByteShuffle ||
+        out_header.width == 0 || out_header.height == 0 ||
+        out_header.width > kDrdMaxDim || out_header.height > kDrdMaxDim) {
         return false;
     }
-    const size_t pixels = static_cast<size_t>(out_header.width) * out_header.height;
-    const size_t frame_bytes = pixels * 4;
+    const uint64_t pixels_u64 = static_cast<uint64_t>(out_header.width) * out_header.height;
+    const uint64_t frame_bytes_u64 = pixels_u64 * 4;
+    const size_t pixels = static_cast<size_t>(pixels_u64);
+    const size_t frame_bytes = static_cast<size_t>(frame_bytes_u64);
     std::vector<uint8_t> comp, shuffled(frame_bytes);
     out_frame_headers.clear();
     out_frames.clear();
     while (true) {
         DrdFrameHeader fhdr{};
         in.read(reinterpret_cast<char*>(&fhdr), sizeof(fhdr));
-        if (in.eof()) break;
-        if (!in.good() || fhdr.uncompressed_bytes != frame_bytes) return false;
+        if (in.eof() && in.gcount() == 0) break;
+        if (!in.good() || fhdr.uncompressed_bytes != frame_bytes_u64 || fhdr.compressed_bytes == 0) return false;
+        const auto pos = in.tellg();
+        if (pos < 0 || static_cast<uint64_t>(pos) + fhdr.compressed_bytes > file_size) return false;
         comp.resize(fhdr.compressed_bytes);
         in.read(reinterpret_cast<char*>(comp.data()), static_cast<std::streamsize>(fhdr.compressed_bytes));
         if (!in.good()) return false;
+        const unsigned long long csz = ZSTD_getFrameContentSize(comp.data(), comp.size());
+        if (csz != ZSTD_CONTENTSIZE_UNKNOWN && csz != frame_bytes_u64) return false;
         const size_t dsize = ZSTD_decompress(shuffled.data(), shuffled.size(), comp.data(), comp.size());
         if (ZSTD_isError(dsize) || dsize != frame_bytes) return false;
         std::vector<float> frame(pixels);

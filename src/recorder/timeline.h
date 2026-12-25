@@ -9,7 +9,7 @@ namespace dr {
 class RecordingTimeline {
 public:
     RecordingTimeline(int64_t first, int64_t frequency, uint32_t fps)
-        : first_(first), frequency_(frequency), fps_(fps) {}
+        : first_(first), frequency_(frequency > 0 ? frequency : 1), fps_(fps > 0 ? fps : 1) {}
 
     int64_t sample_time(uint64_t index) const {
         return first_ + static_cast<int64_t>(index / fps_) * frequency_ +

@@ -12,6 +12,7 @@ inline constexpr float kTwoPi = 6.2831853071795864769f;
 inline constexpr float kPhaseCycles = 8.0f;
 
 inline float saturate(float v) {
+    if (!std::isfinite(v)) return v > 0.0f ? 1.0f : 0.0f;
     return std::clamp(v, 0.0f, 1.0f);
 }
 
@@ -23,8 +24,9 @@ inline uint8_t to_u8(float v) {
 inline float linearize_depth(float d, float z_near, float z_far, bool reversed_z) {
     d = saturate(d);
     if (reversed_z) d = 1.0f - d;
+    if (!std::isfinite(z_near) || !std::isfinite(z_far)) return d;
     const float denom = z_far - d * (z_far - z_near);
-    if (denom <= 1e-6f) return 1.0f;
+    if (!std::isfinite(denom) || denom <= 1e-6f) return 1.0f;
     const float z_view = (z_near * z_far) / denom;
     return saturate((z_view - z_near) / std::max(z_far - z_near, 1e-6f));
 }
@@ -145,9 +147,13 @@ inline AutoDepthConfig compute_auto_depth_config(int32_t backend, bool cur_linea
 
     if (lumas.size() < 16) return out;
 
-    const double cur_ratio = std::clamp(
-        static_cast<double>(cur_z_far) / std::max(static_cast<double>(cur_z_near), 1e-4),
-        1.01, 1e6);
+    const double safe_near = (std::isfinite(cur_z_near) && cur_z_near > 1e-4f)
+        ? static_cast<double>(cur_z_near)
+        : static_cast<double>(default_near);
+    const double safe_far = (std::isfinite(cur_z_far) && cur_z_far > safe_near)
+        ? static_cast<double>(cur_z_far)
+        : static_cast<double>(default_far);
+    const double cur_ratio = std::clamp(safe_far / safe_near, 1.01, 1e6);
 
     std::vector<double> depths;
     depths.reserve(lumas.size());

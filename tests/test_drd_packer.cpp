@@ -1,6 +1,9 @@
 #include "packer/drd_log16.h"
 #include "packer/fov_solver.h"
 
+#include <windows.h>
+#undef near
+#undef far
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -246,7 +249,96 @@ void test_adversarial_fuzz_invariants() {
         CHECK(std::isfinite(qc.depth_std) && qc.depth_std >= 0.0f);
         for (float d : disp) CHECK(std::isfinite(d) && d >= 0.0f);
     }
+
+    // 5. Null/zero-dim convert, NaN/negative segment breaks, TarWriter bad inputs, smooth_segment_fov NaN/Inf
+    {
+        CHECK(!convert_depth_f32_to_log16_and_qc(nullptr, 64, 64, 0.0f, true, nullptr, nullptr).passed);
+        std::vector<FrameRowMeta> rows(4);
+        for (auto& r : rows) r.delta_ms = 16.0;
+        rows[2].delta_ms = std::numeric_limits<double>::quiet_NaN();
+        rows[3].delta_ms = -10.0;
+        CHECK(segment_continuous_runs(rows, std::vector<bool>(4, true), 60.0).size() == 3);
+
+        TarWriter tw;
+        const auto tp = std::filesystem::temp_directory_path() / "test_tar_bad.tar";
+        CHECK(tw.open(tp.string()));
+        CHECK(!tw.add_file("", "x", 1));
+        CHECK(!tw.add_file("null.bin", nullptr, 8));
+        CHECK(!tw.add_file("huge.bin", "x", 0x200000000ULL));
+        CHECK(tw.close());
+        std::error_code ec;
+        std::filesystem::remove(tp, ec);
+
+        const auto bad_img = solve_pair_fov(nullptr, nullptr, nullptr, nullptr, 0, 0, 4);
+        CHECK(!bad_img.has_fov && bad_img.confidence == 0.0);
+
+        std::vector<PairFovEstimate> nasty(4);
+        nasty[0].has_fov = true; nasty[0].fov_y_deg = std::numeric_limits<double>::quiet_NaN(); nasty[0].confidence = 0.9;
+        nasty[1].has_fov = true; nasty[1].fov_y_deg = 70.0; nasty[1].confidence = std::numeric_limits<double>::infinity();
+        nasty[2].has_fov = true; nasty[2].fov_y_deg = 72.0; nasty[2].confidence = 0.8;
+        std::vector<double> fovs, confs;
+        std::vector<bool> has_f;
+        smooth_segment_fov(nasty, fovs, has_f, confs);
+        for (size_t i = 0; i < 4; ++i) {
+            CHECK(std::isfinite(confs[i]) && confs[i] >= 0.0 && confs[i] <= 1.0);
+            if (has_f[i]) CHECK(std::isfinite(fovs[i]));
+        }
+    }
     std::puts("[PASS] C++20 adversarial fuzz invariants");
+}
+
+void test_packer_cli_hardening() {
+    // Run drd_packer.exe (if built beside this test) against OOM-bomb, overflow, negative-dim, and key-in-string clips.
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    const auto packer_exe = std::filesystem::path(exe_buf).parent_path() / L"drd_packer.exe";
+    if (!std::filesystem::is_regular_file(packer_exe)) return;
+
+    const auto root = std::filesystem::temp_directory_path() /
+        ("test_drdp_harden_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+
+    auto run_inspect = [&](const char* name, const std::string& meta, const std::vector<uint8_t>& drd_bytes) -> DWORD {
+        const auto d = root / name;
+        std::filesystem::create_directories(d, ec);
+        { std::ofstream o(d / "clip_meta.json", std::ios::binary); o.write(meta.data(), static_cast<std::streamsize>(meta.size())); }
+        const std::string jl = R"({"seq":0,"capture_frame_idx":0,"qpc":1000,"qpc_freq":10000000,"delta_ms":0.0,"dropped_since_prev":0,"flags":0,"sky_frac":0.0,"post_clear_frac":0.0})";
+        { std::ofstream o(d / "frames.jsonl", std::ios::binary); o.write(jl.data(), static_cast<std::streamsize>(jl.size())); }
+        { std::ofstream o(d / "t_depth.drd", std::ios::binary); o.write(reinterpret_cast<const char*>(drd_bytes.data()), static_cast<std::streamsize>(drd_bytes.size())); }
+        { std::ofstream o(d / "t_color.mkv", std::ios::binary); o.write("dummy", 5); }
+        std::wstring cmd = L"\"" + packer_exe.wstring() + L"\" inspect \"" + d.wstring() + L"\"";
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        CloseHandle(pi.hThread);
+        CHECK(WaitForSingleObject(pi.hProcess, 8000) == WAIT_OBJECT_0);
+        DWORD code = 999;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        return code;
+    };
+
+    auto make_hdr = [](uint32_t w, uint32_t h) {
+        struct { char m[4]; uint32_t v, w, h, pf, c, fc, r; } hd{{'D','R','D','1'}, 1, w, h, 1, 1, 1, 0};
+        std::vector<uint8_t> b(sizeof(hd)); std::memcpy(b.data(), &hd, sizeof(hd));
+        return b;
+    };
+    auto add_fh = [](std::vector<uint8_t>& b, uint32_t cb, uint32_t ub) {
+        struct { uint64_t i; int64_t q; uint32_t cb, ub; } fh{0, 1000, cb, ub};
+        const size_t p = b.size(); b.resize(p + sizeof(fh) + 16, 0xAB); std::memcpy(b.data() + p, &fh, sizeof(fh));
+    };
+
+    const std::string good_meta = R"({"game_exe":"a.exe","backend":"DX11","swap_width":64,"swap_height":64,"target_fps":30,"observed_clear_depth":0.0})";
+    { auto b = make_hdr(65536, 65536); add_fh(b, 16, 0); const DWORD rc = run_inspect("ovf", good_meta, b); CHECK(rc == 1); }
+    { auto b = make_hdr(64, 64); add_fh(b, 0x7FFFFFFFu, 64 * 64 * 4); const DWORD rc = run_inspect("oom", good_meta, b); CHECK(rc == 1); }
+    { auto b = make_hdr(64, 64); add_fh(b, 16, 64 * 64 * 4); const DWORD rc = run_inspect("neg", R"({"game_exe":"a","swap_width":-1,"swap_height":-1})", b); CHECK(rc == 1); }
+    { auto b = make_hdr(128, 128); add_fh(b, 16, 128 * 128 * 4); const DWORD rc = run_inspect("mis", good_meta, b); CHECK(rc == 1); }
+
+    std::filesystem::remove_all(root, ec);
+    std::puts("[PASS] C++20 drd_packer CLI hardening");
 }
 
 } // namespace
@@ -258,6 +350,7 @@ int main() {
         test_fov_solver();
         test_tar_writer();
         test_adversarial_fuzz_invariants();
+        test_packer_cli_hardening();
         std::puts("All C++20 drd_packer self-checks PASSED.");
         return 0;
     } catch (const std::exception& e) {

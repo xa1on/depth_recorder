@@ -806,6 +806,11 @@ inline PairFovEstimate solve_pair_fov(
     int rgb_bpp = 3,
     bool allow_finite_far = true,
     uint32_t seed = 0) {
+    if (!rgb0 || !disp0 || !rgb1 || !disp1 || width < 32 || height < 32 || (rgb_bpp != 3 && rgb_bpp != 4)) {
+        PairFovEstimate e{};
+        e.reason = "invalid_image";
+        return e;
+    }
     // 1. Build 4-level grayscale pyramids at half resolution (960x540 for 1080p)
     std::array<detail::GrayImage, 4> pyr0, pyr1;
     pyr0[0] = detail::rgb_to_half_gray(rgb0, width, height, rgb_bpp);
@@ -824,7 +829,7 @@ inline PairFovEstimate solve_pair_fov(
     for (int y = sh / 10; y < (sh * 86) / 100; y += 4) {
         for (int x = sw / 25; x < (sw * 96) / 100; x += 4) {
             const float d = disp0[static_cast<size_t>(y * 2) * width + (x * 2)];
-            if (d > 1e-6f) v_vals.push_back(d);
+            if (std::isfinite(d) && d > 1e-6f) v_vals.push_back(d);
         }
     }
     if (v_vals.size() < 64) {
@@ -960,22 +965,25 @@ inline void smooth_segment_fov(
     out_fovs.assign(n, 0.0);
     out_has_fov.assign(n, false);
     out_confs.assign(n, 0.0);
+    window = std::max(1, window);
     const int half = window / 2;
 
     std::vector<std::pair<double, double>> vw;
     vw.reserve(window);
     for (int i = 0; i < n; ++i) {
         vw.clear();
-        const double ci = estimates[i].confidence;
-        const bool hi = estimates[i].has_fov;
+        const double raw_ci = estimates[i].confidence;
+        const double ci = (std::isfinite(raw_ci) && raw_ci > 0.0) ? std::clamp(raw_ci, 0.0, 1.0) : 0.0;
         const double fi = estimates[i].fov_y_deg;
+        const bool hi = estimates[i].has_fov && std::isfinite(fi);
         double w_sum = 0.0;
         for (int j = std::max(0, i - half); j <= std::min(n - 1, i + half); ++j) {
             const auto& ej = estimates[j];
-            if (!ej.has_fov || ej.confidence <= 0.05) continue;
+            if (!ej.has_fov || !std::isfinite(ej.fov_y_deg) || !std::isfinite(ej.confidence) || ej.confidence <= 0.05) continue;
+            const double wj = std::clamp(ej.confidence, 0.0, 1.0);
             if (hi && ci > 0.25 && std::fabs(ej.fov_y_deg - fi) > step_deg) continue;
-            vw.push_back({ej.fov_y_deg, ej.confidence});
-            w_sum += ej.confidence;
+            vw.push_back({ej.fov_y_deg, wj});
+            w_sum += wj;
         }
         if (!vw.empty()) {
             std::sort(vw.begin(), vw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
