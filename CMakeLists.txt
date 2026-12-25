@@ -178,6 +178,24 @@ add_test(NAME test_recording_timeline COMMAND test_ipc_ffmpeg --timing-only)
 add_test(NAME test_ipc_ffmpeg COMMAND test_ipc_ffmpeg)
 set_tests_properties(test_ipc_ffmpeg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
 
+add_executable(drd_packer
+    src/packer/drd_packer_main.cpp
+)
+target_include_directories(drd_packer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(drd_packer PRIVATE libzstd_static)
+if(MSVC)
+    target_compile_options(drd_packer PRIVATE /arch:AVX2)
+endif()
+
+add_executable(test_drd_packer
+    tests/test_drd_packer.cpp
+)
+target_include_directories(test_drd_packer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+if(MSVC)
+    target_compile_options(test_drd_packer PRIVATE /arch:AVX2)
+endif()
+add_test(NAME test_drd_packer COMMAND test_drd_packer)
+
 add_executable(sample_dx11_depth WIN32
     tests/sample_dx11_depth.cpp
 )

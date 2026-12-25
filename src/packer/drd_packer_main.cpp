@@ -1,0 +1,1027 @@
+// Multi-threaded C++20 offline ML dataset packer & QC inspector for depth_recorder clips.
+// Zero external dependencies beyond existing libzstd_static + local ffmpeg.exe.
+#include "packer/drd_log16.h"
+#include "packer/fov_solver.h"
+#include "recorder/depth_zstd_writer.h"
+
+#include <windows.h>
+#include <zstd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace dr::packer;
+
+namespace {
+
+// Minimal flat-JSON extractors for our own clip_meta.json and frames.jsonl schemas.
+bool json_find_value(std::string_view json, std::string_view key, std::string_view& out_val) {
+    const std::string pat = "\"" + std::string(key) + "\"";
+    size_t pos = json.find(pat);
+    if (pos == std::string_view::npos) return false;
+    pos = json.find(':', pos + pat.size());
+    if (pos == std::string_view::npos) return false;
+    ++pos;
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' || json[pos] == '\r' || json[pos] == '\n')) ++pos;
+    if (pos >= json.size()) return false;
+    if (json[pos] == '"') {
+        ++pos;
+        size_t end = pos;
+        while (end < json.size() && json[end] != '"') {
+            if (json[end] == '\\' && end + 1 < json.size()) end += 2;
+            else ++end;
+        }
+        out_val = json.substr(pos, end - pos);
+        return true;
+    }
+    size_t end = pos;
+    while (end < json.size() && json[end] != ',' && json[end] != '}' && json[end] != '\n' && json[end] != '\r') ++end;
+    while (end > pos && (json[end - 1] == ' ' || json[end - 1] == '\t')) --end;
+    out_val = json.substr(pos, end - pos);
+    return true;
+}
+
+std::string json_str(std::string_view json, std::string_view key, std::string def = {}) {
+    std::string_view v;
+    return json_find_value(json, key, v) ? std::string(v) : def;
+}
+
+double json_num(std::string_view json, std::string_view key, double def = 0.0) {
+    std::string_view v;
+    if (!json_find_value(json, key, v) || v == "null" || v.empty()) return def;
+    return std::strtod(std::string(v).c_str(), nullptr);
+}
+
+int64_t json_i64(std::string_view json, std::string_view key, int64_t def = 0) {
+    std::string_view v;
+    if (!json_find_value(json, key, v) || v == "null" || v.empty()) return def;
+    return std::strtoll(std::string(v).c_str(), nullptr, 10);
+}
+
+struct ClipInfo {
+    fs::path dir;
+    fs::path mkv_path;
+    fs::path drd_path;
+    std::string game_exe;
+    std::string backend;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t target_fps = 30;
+    uint64_t frames_written = 0;
+    uint64_t frames_dropped = 0;
+    float clear_depth = std::numeric_limits<float>::quiet_NaN();
+    std::vector<FrameRowMeta> rows;
+};
+
+bool load_clip_info(const fs::path& dir, ClipInfo& out) {
+    out = {};
+    out.dir = dir;
+    std::ifstream mf(dir / "clip_meta.json", std::ios::binary);
+    if (!mf.is_open()) return false;
+    std::ostringstream mss;
+    mss << mf.rdbuf();
+    const std::string mtxt = mss.str();
+
+    out.game_exe = json_str(mtxt, "game_exe");
+    out.backend = json_str(mtxt, "backend");
+    out.width = static_cast<uint32_t>(json_i64(mtxt, "swap_width"));
+    out.height = static_cast<uint32_t>(json_i64(mtxt, "swap_height"));
+    out.target_fps = static_cast<uint32_t>(json_i64(mtxt, "target_fps", 30));
+    out.frames_written = static_cast<uint64_t>(json_i64(mtxt, "frames_written"));
+    out.frames_dropped = static_cast<uint64_t>(json_i64(mtxt, "frames_dropped"));
+    const double cd = json_num(mtxt, "observed_clear_depth", std::numeric_limits<double>::quiet_NaN());
+    out.clear_depth = static_cast<float>(cd);
+
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        const auto name = entry.path().filename().string();
+        if (name.ends_with("_color.mkv")) out.mkv_path = entry.path();
+        if (name.ends_with("_depth.drd")) out.drd_path = entry.path();
+    }
+    if (out.mkv_path.empty() || out.drd_path.empty()) return false;
+
+    std::ifstream jf(dir / "frames.jsonl", std::ios::binary);
+    if (!jf.is_open()) return false;
+    std::string line;
+    while (std::getline(jf, line)) {
+        if (line.empty()) continue;
+        FrameRowMeta r{};
+        r.seq = static_cast<uint64_t>(json_i64(line, "seq"));
+        r.capture_frame_idx = static_cast<uint64_t>(json_i64(line, "capture_frame_idx"));
+        r.qpc = json_i64(line, "qpc");
+        r.qpc_freq = json_i64(line, "qpc_freq");
+        r.delta_ms = json_num(line, "delta_ms");
+        r.dropped_since_prev = static_cast<uint32_t>(json_i64(line, "dropped_since_prev"));
+        r.flags = static_cast<uint32_t>(json_i64(line, "flags"));
+        r.sky_frac = static_cast<float>(json_num(line, "sky_frac"));
+        r.post_clear_frac = static_cast<float>(json_num(line, "post_clear_frac"));
+        out.rows.push_back(r);
+    }
+    return !out.rows.empty();
+}
+
+std::wstring utf8_to_wide(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::wstring find_ffmpeg_exe() {
+    wchar_t exe_dir[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_dir, MAX_PATH);
+    fs::path local = fs::path(exe_dir).parent_path() / L"ffmpeg.exe";
+    if (fs::is_regular_file(local)) return local.wstring();
+    fs::path build_rel = fs::current_path() / L"build" / L"Release" / L"ffmpeg.exe";
+    if (fs::is_regular_file(build_rel)) return build_rel.wstring();
+    return L"ffmpeg.exe";
+}
+
+// Indexed DRD1 reader supporting parallel random-access frame decompression across worker threads.
+class DrdIndex {
+public:
+    bool open(const fs::path& path) {
+        path_ = path;
+        entries_.clear();
+        std::ifstream in(path, std::ios::binary);
+        if (!in.is_open()) return false;
+        in.read(reinterpret_cast<char*>(&hdr_), sizeof(hdr_));
+        if (!in.good() || std::memcmp(hdr_.magic, "DRD1", 4) != 0 || hdr_.version != 1) return false;
+        const uint32_t expected_ub = hdr_.width * hdr_.height * 4;
+        while (true) {
+            dr::DrdFrameHeader fh{};
+            in.read(reinterpret_cast<char*>(&fh), sizeof(fh));
+            if (in.eof()) break;
+            if (!in.good() || fh.uncompressed_bytes != expected_ub) return false;
+            const uint64_t off = static_cast<uint64_t>(in.tellg());
+            entries_.push_back({off, fh.compressed_bytes, fh.uncompressed_bytes});
+            in.seekg(static_cast<std::streamoff>(fh.compressed_bytes), std::ios::cur);
+            if (!in.good()) return false;
+        }
+        return !entries_.empty();
+    }
+
+    size_t size() const { return entries_.size(); }
+    const dr::DrdFileHeader& header() const { return hdr_; }
+
+    // Reads raw compressed bytes sequentially (fast OS page-cache read).
+    bool read_compressed(std::ifstream& in, size_t idx, std::vector<uint8_t>& out_blob) const {
+        if (idx >= entries_.size()) return false;
+        const auto& e = entries_[idx];
+        out_blob.resize(e.comp_bytes);
+        in.seekg(static_cast<std::streamoff>(e.offset), std::ios::beg);
+        in.read(reinterpret_cast<char*>(out_blob.data()), static_cast<std::streamsize>(e.comp_bytes));
+        return in.good();
+    }
+
+    static bool decompress_to_f32(ZSTD_DCtx* dctx, const std::vector<uint8_t>& blob,
+                                  uint32_t width, uint32_t height,
+                                  std::vector<uint8_t>& scratch_shuf, std::vector<float>& out_f32) {
+        const size_t pixels = static_cast<size_t>(width) * height;
+        const size_t bytes = pixels * 4;
+        scratch_shuf.resize(bytes);
+        const size_t dsize = ZSTD_decompressDCtx(dctx, scratch_shuf.data(), bytes, blob.data(), blob.size());
+        if (ZSTD_isError(dsize) || dsize != bytes) return false;
+        out_f32.resize(pixels);
+        dr::byte_unshuffle_4(scratch_shuf.data(), reinterpret_cast<uint8_t*>(out_f32.data()), pixels);
+        return true;
+    }
+
+private:
+    struct Entry { uint64_t offset; uint32_t comp_bytes; uint32_t uncomp_bytes; };
+    fs::path path_;
+    dr::DrdFileHeader hdr_{};
+    std::vector<Entry> entries_;
+};
+
+// Streaming RGBA32 frame reader via FFmpeg stdout pipe (zero temp files, 32-bit aligned for NVENC & SIMD).
+class MkvFrameReader {
+public:
+    ~MkvFrameReader() { close(); }
+
+    bool open(const std::wstring& ffmpeg, const fs::path& mkv_path, uint32_t width, uint32_t height, size_t max_frames = 0) {
+        close();
+        frame_bytes_ = static_cast<size_t>(width) * height * 4;
+
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE read_h = nullptr, write_h = nullptr;
+        if (!CreatePipe(&read_h, &write_h, &sa, 16 * 1024 * 1024)) return false;
+        SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0);
+
+        std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -hide_banner -loglevel error -i \"" + mkv_path.wstring() + L"\"";
+        if (max_frames > 0) cmd += L" -frames:v " + std::to_wstring(max_frames);
+        cmd += L" -f rawvideo -pix_fmt rgba -";
+
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdOutput = write_h;
+        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+        si.hStdInput = nullptr;
+
+        PROCESS_INFORMATION pi{};
+        const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        CloseHandle(write_h);
+        if (!ok) {
+            CloseHandle(read_h);
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        pipe_ = read_h;
+        proc_ = pi.hProcess;
+        return true;
+    }
+
+    bool read_next(std::vector<uint8_t>& out_rgba) {
+        if (!pipe_) return false;
+        out_rgba.resize(frame_bytes_);
+        size_t got = 0;
+        while (got < frame_bytes_) {
+            DWORD chunk = 0;
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(frame_bytes_ - got, 4 * 1024 * 1024));
+            if (!ReadFile(pipe_, out_rgba.data() + got, want, &chunk, nullptr) || chunk == 0) {
+                return false;
+            }
+            got += chunk;
+        }
+        return true;
+    }
+
+    void close() {
+        if (pipe_) { CloseHandle(pipe_); pipe_ = nullptr; }
+        if (proc_) {
+            WaitForSingleObject(proc_, 3000);
+            CloseHandle(proc_);
+            proc_ = nullptr;
+        }
+    }
+
+private:
+    HANDLE pipe_ = nullptr;
+    HANDLE proc_ = nullptr;
+    size_t frame_bytes_ = 0;
+};
+
+bool probe_nvenc_444(const std::wstring& ffmpeg, uint32_t width, uint32_t height) {
+    std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -hide_banner -loglevel error "
+                       L"-f lavfi -i color=size=" + std::to_wstring(width) + L"x" + std::to_wstring(height) +
+                       L":rate=30,format=rgba -frames:v 1 -c:v h264_nvenc -preset p4 -profile:v high444p "
+                       L"-rgb_mode yuv444 -rc constqp -qp 12 -f null -";
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    WaitForSingleObject(pi.hProcess, 5000);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess);
+    return code == 0;
+}
+
+bool encode_micro_clip_mkv(
+    const std::wstring& ffmpeg,
+    const std::vector<const uint8_t*>& rgba_frames,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    bool use_nvenc,
+    std::vector<uint8_t>& out_mkv_bytes) {
+    if (rgba_frames.empty()) return false;
+    static std::atomic<uint64_t> tmp_seq{0};
+    wchar_t tmp_dir[MAX_PATH]{};
+    GetTempPathW(MAX_PATH, tmp_dir);
+    const fs::path tmp_path = fs::path(tmp_dir) /
+        (L"drp_mc_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++tmp_seq) + L".mkv");
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE read_h = nullptr, write_h = nullptr;
+    if (!CreatePipe(&read_h, &write_h, &sa, 16 * 1024 * 1024)) return false;
+    SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -y -hide_banner -loglevel error "
+                       L"-f rawvideo -pixel_format rgba -video_size " +
+                       std::to_wstring(width) + L"x" + std::to_wstring(height) +
+                       L" -framerate " + std::to_wstring(fps) + L" -i pipe:0 ";
+    if (use_nvenc) {
+        cmd += L"-c:v h264_nvenc -preset p4 -profile:v high444p -rgb_mode yuv444 -rc constqp -qp 12 -g " +
+               std::to_wstring(rgba_frames.size());
+    } else {
+        cmd += L"-vf \"scale=in_range=full:out_range=full:out_color_matrix=bt709\" "
+               L"-c:v libx264 -preset superfast -crf 8 -pix_fmt yuv444p -g " +
+               std::to_wstring(rgba_frames.size()) +
+               L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc";
+    }
+    cmd += L" \"" + tmp_path.wstring() + L"\"";
+
+    STARTUPINFOW si{sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = read_h;
+    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    CloseHandle(read_h);
+    if (!ok) {
+        CloseHandle(write_h);
+        return false;
+    }
+    CloseHandle(pi.hThread);
+
+    const size_t frame_bytes = static_cast<size_t>(width) * height * 4;
+    bool write_ok = true;
+    for (const uint8_t* ptr : rgba_frames) {
+        size_t sent = 0;
+        while (sent < frame_bytes) {
+            DWORD written = 0;
+            const DWORD chunk = static_cast<DWORD>(std::min<size_t>(frame_bytes - sent, 4 * 1024 * 1024));
+            if (!WriteFile(write_h, ptr + sent, chunk, &written, nullptr) || written == 0) {
+                write_ok = false;
+                break;
+            }
+            sent += written;
+        }
+        if (!write_ok) break;
+    }
+    CloseHandle(write_h);
+
+    WaitForSingleObject(pi.hProcess, 15000);
+    DWORD exit_code = 1;
+    GetExitCodeProcess(pi.hProcess, &exit_code);
+    CloseHandle(pi.hProcess);
+
+    bool read_ok = false;
+    if (write_ok && exit_code == 0) {
+        std::ifstream in(tmp_path, std::ios::binary | std::ios::ate);
+        if (in.is_open()) {
+            const auto sz = in.tellg();
+            if (sz > 0) {
+                out_mkv_bytes.resize(static_cast<size_t>(sz));
+                in.seekg(0, std::ios::beg);
+                in.read(reinterpret_cast<char*>(out_mkv_bytes.data()), sz);
+                read_ok = in.good();
+            }
+        }
+    }
+    std::error_code ec;
+    fs::remove(tmp_path, ec);
+    return read_ok;
+}
+
+template <typename Fn>
+void parallel_for(size_t count, unsigned num_threads, Fn&& fn) {
+    if (count == 0) return;
+    const unsigned threads = std::max(1u, std::min<unsigned>(num_threads, static_cast<unsigned>(count)));
+    if (threads == 1) {
+        for (size_t i = 0; i < count; ++i) fn(i, 0u);
+        return;
+    }
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> pool;
+    pool.reserve(threads);
+    for (unsigned t = 0; t < threads; ++t) {
+        pool.emplace_back([&, t] {
+            while (true) {
+                const size_t idx = next.fetch_add(1, std::memory_order_relaxed);
+                if (idx >= count) break;
+                fn(idx, t);
+            }
+        });
+    }
+    for (auto& th : pool) th.join();
+}
+
+int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_stride, bool verbose, unsigned threads) {
+    ClipInfo info;
+    if (!load_clip_info(clip_dir, info)) {
+        std::fprintf(stderr, "Failed to load clip metadata from %s\n", clip_dir.string().c_str());
+        return 1;
+    }
+    DrdIndex drd;
+    if (!drd.open(info.drd_path)) {
+        std::fprintf(stderr, "Failed to index DRD1 file %s\n", info.drd_path.string().c_str());
+        return 1;
+    }
+
+    const size_t n_frames = std::min(info.rows.size(), drd.size());
+    const bool is_rev = infer_is_reversed_z(info.clear_depth);
+
+    std::vector<size_t> qc_indices;
+    for (size_t i = 0; i < n_frames; i += static_cast<size_t>(std::max(1, qc_stride))) qc_indices.push_back(i);
+
+    std::vector<std::pair<size_t, size_t>> pairs;
+    if (fov_pairs > 0 && n_frames > static_cast<size_t>(fov_stride) + 2) {
+        const size_t span = n_frames - static_cast<size_t>(fov_stride) - 2;
+        const int count = std::min<int>(fov_pairs, static_cast<int>(span));
+        for (int k = 0; k < count; ++k) {
+            const size_t s = 1 + (count > 1 ? (span * static_cast<size_t>(k)) / static_cast<size_t>(count - 1) : 0);
+            if (pairs.empty() || pairs.back().first != s) pairs.push_back({s, s + static_cast<size_t>(fov_stride)});
+        }
+    }
+
+    // Gather all unique depth frame indices needed
+    std::vector<size_t> all_idx = qc_indices;
+    for (auto [a, b] : pairs) { all_idx.push_back(a); all_idx.push_back(b); }
+    std::sort(all_idx.begin(), all_idx.end());
+    all_idx.erase(std::unique(all_idx.begin(), all_idx.end()), all_idx.end());
+
+    // Read compressed blobs sequentially, then decompress + QC + disparity in parallel
+    std::vector<std::vector<uint8_t>> blobs(all_idx.size());
+    {
+        std::ifstream in(info.drd_path, std::ios::binary);
+        for (size_t k = 0; k < all_idx.size(); ++k) drd.read_compressed(in, all_idx[k], blobs[k]);
+    }
+    std::vector<FrameQcResult> qc_res(all_idx.size());
+    std::vector<std::vector<float>> disps(all_idx.size());
+    std::vector<ZSTD_DCtx*> dctxs(threads);
+    for (unsigned t = 0; t < threads; ++t) dctxs[t] = ZSTD_createDCtx();
+
+    parallel_for(all_idx.size(), threads, [&](size_t k, unsigned tid) {
+        std::vector<uint8_t> shuf;
+        std::vector<float> raw;
+        if (!DrdIndex::decompress_to_f32(dctxs[tid], blobs[k], info.width, info.height, shuf, raw)) return;
+        const size_t fidx = all_idx[k];
+        bool need_disp = false;
+        for (auto [a, b] : pairs) if (a == fidx || b == fidx) { need_disp = true; break; }
+        if (need_disp) disps[k].resize(static_cast<size_t>(info.width) * info.height);
+        qc_res[k] = convert_depth_f32_to_log16_and_qc(
+            raw.data(), info.width, info.height, info.clear_depth, true,
+            nullptr, need_disp ? disps[k].data() : nullptr);
+    });
+    for (auto* d : dctxs) ZSTD_freeDCtx(d);
+
+    auto find_slot = [&](size_t fidx) -> size_t {
+        auto it = std::lower_bound(all_idx.begin(), all_idx.end(), fidx);
+        return static_cast<size_t>(it - all_idx.begin());
+    };
+
+    int qc_pass = 0, qc_fail = 0;
+    for (size_t fidx : qc_indices) {
+        if (qc_res[find_slot(fidx)].passed) ++qc_pass; else ++qc_fail;
+    }
+
+    // Stream needed RGB frames once from MKV
+    std::vector<std::vector<uint8_t>> rgbs(all_idx.size());
+    if (!pairs.empty()) {
+        const size_t max_need = pairs.back().second + 1;
+        MkvFrameReader reader;
+        if (!reader.open(find_ffmpeg_exe(), info.mkv_path, info.width, info.height, max_need)) {
+            std::fprintf(stderr, "Failed to open MKV via ffmpeg.\n");
+            return 1;
+        }
+        std::vector<uint8_t> frame_buf;
+        for (size_t i = 0; i < max_need; ++i) {
+            if (!reader.read_next(frame_buf)) break;
+            for (auto [a, b] : pairs) {
+                if (a == i || b == i) {
+                    rgbs[find_slot(i)] = frame_buf;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Solve FOV pairs in parallel across all CPU cores
+    std::vector<PairFovEstimate> ests(pairs.size());
+    parallel_for(pairs.size(), threads, [&](size_t k, unsigned) {
+        const size_t sa = find_slot(pairs[k].first);
+        const size_t sb = find_slot(pairs[k].second);
+        if (!rgbs[sa].empty() && !rgbs[sb].empty() && !disps[sa].empty() && !disps[sb].empty()) {
+            ests[k] = solve_pair_fov(rgbs[sa].data(), disps[sa].data(), rgbs[sb].data(), disps[sb].data(),
+                                     static_cast<int>(info.width), static_cast<int>(info.height), 4, true,
+                                     static_cast<uint32_t>(k));
+        }
+    });
+
+    const double dur = (n_frames > 1 && info.rows[0].qpc_freq > 0)
+        ? static_cast<double>(info.rows[n_frames - 1].qpc - info.rows[0].qpc) / static_cast<double>(info.rows[0].qpc_freq)
+        : 0.0;
+    const uint64_t gf = (n_frames > 1) ? (info.rows[n_frames - 1].capture_frame_idx - info.rows[0].capture_frame_idx) : 0;
+    std::vector<double> dts;
+    for (size_t i = 1; i < n_frames; ++i) dts.push_back(info.rows[i].delta_ms);
+    std::sort(dts.begin(), dts.end());
+    const double p50 = dts.empty() ? 0.0 : dts[dts.size() / 2];
+    const double p99 = dts.empty() ? 0.0 : dts[(dts.size() * 99) / 100];
+    const double dmax = dts.empty() ? 0.0 : dts.back();
+
+    std::printf("Clip: %s\n", clip_dir.filename().string().c_str());
+    std::printf("  Game: %s (%s) | %ux%u | %s (clear=%.4g)\n",
+                info.game_exe.c_str(), info.backend.c_str(), info.width, info.height,
+                is_rev ? "Reversed-Z" : "Forward-Z", info.clear_depth);
+    std::printf("  Frames: %zu (%.2fs) | rec=%.2f fps | game=%.1f fps | drops=%llu\n",
+                n_frames, dur, dur > 0 ? (n_frames - 1) / dur : 0.0, dur > 0 ? gf / dur : 0.0,
+                static_cast<unsigned long long>(info.frames_dropped));
+    std::printf("  delta_ms: p50=%.2f p99=%.2f max=%.2f\n", p50, p99, dmax);
+    std::printf("  QC sampled (stride=%d): %d passed, %d rejected\n", qc_stride, qc_pass, qc_fail);
+
+    std::vector<std::pair<double, double>> confident;
+    for (size_t k = 0; k < ests.size(); ++k) {
+        const auto& e = ests[k];
+        if (verbose) {
+            std::printf("    pair (%zu->%zu): fov_y=%s conf=%.2f inl=%d/%d rmse=%.2fpx b=%.5f (%s)\n",
+                        pairs[k].first, pairs[k].second,
+                        e.has_fov ? std::to_string(e.fov_y_deg).substr(0, 6).c_str() : "None",
+                        e.confidence, e.inliers, e.total_tracks, e.reproj_rmse_px, e.far_shift_b, e.reason.c_str());
+        }
+        if (e.has_fov && e.confidence > 0.1) confident.push_back({e.fov_y_deg, e.confidence});
+    }
+    if (!confident.empty()) {
+        std::sort(confident.begin(), confident.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        double wsum = 0.0;
+        for (const auto& [v, w] : confident) wsum += w;
+        double acc = 0.0, med_fov = confident.back().first;
+        for (const auto& [v, w] : confident) { acc += w; if (acc >= 0.5 * wsum) { med_fov = v; break; } }
+        const double aspect = static_cast<double>(info.width) / static_cast<double>(info.height);
+        const double hfov = 2.0 * std::atan(std::tan(med_fov * kPi / 360.0) * aspect) * (180.0 / kPi);
+        std::printf("  FOV solver (%zu/%zu confident pairs): fov_y=%.2f deg (fov_x=%.2f deg @ %u:%u), mean_conf=%.2f\n",
+                    confident.size(), ests.size(), med_fov, hfov, info.width, info.height, wsum / confident.size());
+    } else {
+        std::printf("  FOV solver: 0/%zu confident pairs\n", ests.size());
+    }
+    return 0;
+}
+
+struct ShardState {
+    fs::path out_dir;
+    uint64_t max_bytes = 384ULL * 1024 * 1024;
+    uint32_t index = 0;
+    TarWriter tar;
+    std::vector<fs::path> written_shards;
+
+    bool ensure_open() {
+        if (tar.is_open() && tar.bytes_written() >= max_bytes) {
+            if (!tar.close()) return false;
+            ++index;
+        }
+        if (!tar.is_open()) {
+            char name[64]{};
+            std::snprintf(name, sizeof(name), "shard_%05u.tar", index);
+            const fs::path p = out_dir / name;
+            if (!tar.open(p.string())) return false;
+            written_shards.push_back(p);
+        }
+        return true;
+    }
+};
+
+int pack_one_clip(
+    const fs::path& clip_dir,
+    ShardState& shard,
+    const std::wstring& ffmpeg,
+    bool use_nvenc,
+    int clip_len,
+    int clip_stride,
+    int zstd_level,
+    int fov_step,
+    bool mask_post_clear,
+    int max_windows,
+    unsigned threads) {
+    const auto t_start = std::chrono::steady_clock::now();
+    ClipInfo info;
+    if (!load_clip_info(clip_dir, info)) {
+        std::fprintf(stderr, "Skip %s: failed to load metadata\n", clip_dir.string().c_str());
+        return 1;
+    }
+    DrdIndex drd;
+    if (!drd.open(info.drd_path)) {
+        std::fprintf(stderr, "Skip %s: failed to open DRD1\n", clip_dir.string().c_str());
+        return 1;
+    }
+
+    const size_t n_frames = std::min(info.rows.size(), drd.size());
+    const size_t pixels = static_cast<size_t>(info.width) * info.height;
+    const double nominal_dt = 1000.0 / std::max<double>(info.target_fps, 1.0);
+    const double max_dt = nominal_dt * 2.5;
+    const bool is_rev = infer_is_reversed_z(info.clear_depth);
+
+    // Pre-create per-thread ZSTD_DCtx; each background encode worker owns its own ZSTD_CCtx + scratch buffers.
+    std::vector<ZSTD_DCtx*> dctxs(threads);
+    for (unsigned t = 0; t < threads; ++t) dctxs[t] = ZSTD_createDCtx();
+
+    std::ifstream drd_in(info.drd_path, std::ios::binary);
+    MkvFrameReader mkv_reader;
+    const size_t max_stream = (max_windows > 0)
+        ? std::min(n_frames, static_cast<size_t>(max_windows - 1) * static_cast<size_t>(clip_stride) + static_cast<size_t>(clip_len))
+        : n_frames;
+    if (!mkv_reader.open(ffmpeg, info.mkv_path, info.width, info.height, max_stream)) {
+        std::fprintf(stderr, "Failed to open MKV stream for %s\n", clip_dir.string().c_str());
+        for (auto* d : dctxs) ZSTD_freeDCtx(d);
+        return 1;
+    }
+
+    struct BufferedFrame {
+        size_t idx = 0;
+        std::vector<uint8_t> rgba;
+        std::vector<uint8_t> drd_blob;
+        std::vector<uint16_t> u16;
+        std::vector<float> disp;
+        FrameQcResult qc{};
+    };
+
+    std::vector<BufferedFrame> run_buf;
+    run_buf.reserve(static_cast<size_t>(clip_len) * 2);
+
+    size_t packed_windows = 0;
+    size_t qc_rejected = 0;
+    std::atomic<uint64_t> tot_depth_bytes{0};
+    std::atomic<uint64_t> tot_color_bytes{0};
+    double t_read_s = 0.0, t_drd_s = 0.0, t_fov_s = 0.0;
+
+    // 3-worker async encode pool hides per-micro-clip NVENC process startup latency & overlaps Zstd+NVENC+Tar I/O.
+    struct EncJob {
+        std::vector<BufferedFrame> frames;
+        std::vector<double> fovs;
+        std::vector<bool> has_fov;
+        std::vector<double> confs;
+        double b_med = 0.0;
+        size_t win_idx = 0;
+    };
+    constexpr size_t kEncWorkers = 3;
+    std::mutex q_mtx, tar_mtx;
+    std::condition_variable q_cv;
+    std::deque<EncJob> enc_queue;
+    bool enc_stop = false;
+    std::atomic<bool> enc_ok{true};
+    std::vector<std::thread> enc_workers;
+    enc_workers.reserve(kEncWorkers);
+    for (size_t wi = 0; wi < kEncWorkers; ++wi) {
+        enc_workers.emplace_back([&, clip_len, zstd_level, use_nvenc, is_rev] {
+            ZSTD_CCtx* w_cctx = ZSTD_createCCtx();
+            ZSTD_CCtx_setParameter(w_cctx, ZSTD_c_compressionLevel, zstd_level);
+            ZSTD_CCtx_setParameter(w_cctx, ZSTD_c_nbWorkers, 2);
+            std::vector<uint8_t> shuf_buf;
+            std::vector<uint8_t> comp_buf;
+            while (true) {
+                EncJob job;
+                {
+                    std::unique_lock lk(q_mtx);
+                    q_cv.wait(lk, [&] { return !enc_queue.empty() || enc_stop; });
+                    if (enc_queue.empty()) break;
+                    job = std::move(enc_queue.front());
+                    enc_queue.pop_front();
+                }
+                q_cv.notify_all();
+                if (!enc_ok.load(std::memory_order_relaxed)) continue;
+
+                const size_t W = job.frames.size();
+                std::vector<const uint8_t*> rgba_ptrs(W);
+                for (size_t k = 0; k < W; ++k) rgba_ptrs[k] = job.frames[k].rgba.data();
+
+                std::vector<uint8_t> color_blob;
+                bool color_ok = false;
+                std::thread color_thread([&] {
+                    color_ok = encode_micro_clip_mkv(ffmpeg, rgba_ptrs, info.width, info.height, info.target_fps, use_nvenc, color_blob);
+                });
+
+                const size_t total_u16 = W * pixels;
+                const size_t raw_u16_bytes = total_u16 * 2;
+                shuf_buf.resize(raw_u16_bytes);
+                uint8_t* p0 = shuf_buf.data();
+                uint8_t* p1 = shuf_buf.data() + total_u16;
+                for (size_t k = 0; k < W; ++k) {
+                    const uint16_t* src = job.frames[k].u16.data();
+                    uint8_t* d0 = p0 + k * pixels;
+                    uint8_t* d1 = p1 + k * pixels;
+                    for (size_t i = 0; i < pixels; ++i) {
+                        d0[i] = static_cast<uint8_t>(src[i] & 0xFFu);
+                        d1[i] = static_cast<uint8_t>(src[i] >> 8);
+                    }
+                }
+                comp_buf.resize(ZSTD_compressBound(raw_u16_bytes));
+                const size_t csize = ZSTD_compress2(w_cctx, comp_buf.data(), comp_buf.size(),
+                                                    shuf_buf.data(), raw_u16_bytes);
+                color_thread.join();
+
+                if (!color_ok || ZSTD_isError(csize)) {
+                    enc_ok.store(false, std::memory_order_release);
+                    continue;
+                }
+
+                std::ostringstream js;
+                js << "{\n"
+                   << "  \"schema_version\": 1,\n"
+                   << "  \"source_clip\": \"" << clip_dir.filename().string() << "\",\n"
+                   << "  \"game_exe\": \"" << info.game_exe << "\",\n"
+                   << "  \"backend\": \"" << info.backend << "\",\n"
+                   << "  \"width\": " << info.width << ",\n"
+                   << "  \"height\": " << info.height << ",\n"
+                   << "  \"num_frames\": " << W << ",\n"
+                   << "  \"target_fps\": " << info.target_fps << ",\n"
+                   << "  \"reversed_z_source\": " << (is_rev ? "true" : "false") << ",\n"
+                   << "  \"log16_eps\": 1e-6,\n"
+                   << "  \"log16_sky\": 0,\n"
+                   << "  \"log16_invalid\": 65535,\n"
+                   << "  \"source_frame_indices\": [";
+                for (size_t k = 0; k < W; ++k) js << (k ? ", " : "") << job.frames[k].idx;
+                js << "],\n  \"delta_ms\": [";
+                for (size_t k = 0; k < W; ++k) {
+                    char num[32]{};
+                    std::snprintf(num, sizeof(num), "%.3f", info.rows[job.frames[k].idx].delta_ms);
+                    js << (k ? ", " : "") << num;
+                }
+                js << "],\n  \"per_frame_fov_y_deg\": [";
+                for (size_t k = 0; k < W; ++k) {
+                    if (k) js << ", ";
+                    if (job.has_fov[k]) {
+                        char num[32]{};
+                        std::snprintf(num, sizeof(num), "%.3f", job.fovs[k]);
+                        js << num;
+                    } else {
+                        js << "null";
+                    }
+                }
+                js << "],\n  \"per_frame_fov_conf\": [";
+                for (size_t k = 0; k < W; ++k) {
+                    char num[32]{};
+                    std::snprintf(num, sizeof(num), "%.3f", job.confs[k]);
+                    js << (k ? ", " : "") << num;
+                }
+                char bbuf[32]{};
+                std::snprintf(bbuf, sizeof(bbuf), "%.6f", job.b_med);
+                js << "],\n  \"far_shift_b_median\": " << bbuf << "\n}\n";
+                const std::string meta_str = js.str();
+
+                char key[160]{};
+                std::snprintf(key, sizeof(key), "%s_w%04zu", clip_dir.filename().string().c_str(), job.win_idx);
+                const std::string ks(key);
+
+                {
+                    std::lock_guard tlk(tar_mtx);
+                    if (!shard.ensure_open() ||
+                        !shard.tar.add_file(ks + ".color.mkv", color_blob.data(), color_blob.size()) ||
+                        !shard.tar.add_file(ks + ".depth.u16.zst", comp_buf.data(), csize) ||
+                        !shard.tar.add_file(ks + ".json", meta_str.data(), meta_str.size())) {
+                        enc_ok.store(false, std::memory_order_release);
+                        continue;
+                    }
+                }
+                tot_color_bytes.fetch_add(color_blob.size(), std::memory_order_relaxed);
+                tot_depth_bytes.fetch_add(csize, std::memory_order_relaxed);
+            }
+            ZSTD_freeCCtx(w_cctx);
+        });
+    }
+
+    auto finish_bg_enc = [&]() -> bool {
+        {
+            std::lock_guard lk(q_mtx);
+            enc_stop = true;
+        }
+        q_cv.notify_all();
+        for (auto& w : enc_workers) if (w.joinable()) w.join();
+        return enc_ok.load(std::memory_order_acquire);
+    };
+
+    auto flush_window = [&](size_t start_pos) -> bool {
+        const size_t W = static_cast<size_t>(clip_len);
+        const auto tf0 = std::chrono::steady_clock::now();
+        std::vector<size_t> solve_ks;
+        for (size_t k = 0; k < W; k += static_cast<size_t>(fov_step)) solve_ks.push_back(k);
+        std::vector<PairFovEstimate> ests(W);
+        parallel_for(solve_ks.size(), threads, [&](size_t si, unsigned) {
+            const size_t k = solve_ks[si];
+            size_t a = k;
+            size_t b = std::min(k + static_cast<size_t>(fov_step), W - 1);
+            if (a == b) a = (k >= static_cast<size_t>(fov_step)) ? (k - static_cast<size_t>(fov_step)) : 0;
+            const auto& fa = run_buf[start_pos + a];
+            const auto& fb = run_buf[start_pos + b];
+            ests[k] = solve_pair_fov(fa.rgba.data(), fa.disp.data(), fb.rgba.data(), fb.disp.data(),
+                                     static_cast<int>(info.width), static_cast<int>(info.height), 4, true,
+                                     static_cast<uint32_t>(k));
+        });
+
+        EncJob job;
+        smooth_segment_fov(ests, job.fovs, job.has_fov, job.confs);
+        std::vector<double> bs;
+        bs.reserve(solve_ks.size());
+        for (size_t k : solve_ks) bs.push_back(ests[k].far_shift_b);
+        std::sort(bs.begin(), bs.end());
+        job.b_med = bs.empty() ? 0.0 : bs[bs.size() / 2];
+        job.win_idx = packed_windows++;
+        t_fov_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tf0).count();
+
+        if (!enc_ok.load(std::memory_order_acquire)) return false;
+
+        job.frames.resize(W);
+        for (size_t k = 0; k < W; ++k) {
+            if (clip_stride >= clip_len) {
+                job.frames[k] = std::move(run_buf[start_pos + k]);
+                job.frames[k].disp.clear();
+                job.frames[k].disp.shrink_to_fit();
+            } else {
+                job.frames[k].idx = run_buf[start_pos + k].idx;
+                job.frames[k].rgba = run_buf[start_pos + k].rgba;
+                job.frames[k].u16 = run_buf[start_pos + k].u16;
+            }
+        }
+
+        {
+            std::unique_lock lk(q_mtx);
+            q_cv.wait(lk, [&] { return enc_queue.size() < kEncWorkers || !enc_ok.load(std::memory_order_relaxed); });
+            if (!enc_ok.load(std::memory_order_acquire)) return false;
+            enc_queue.push_back(std::move(job));
+        }
+        q_cv.notify_one();
+        return true;
+    };
+
+    // Read frames in parallel-friendly chunks of clip_len
+    size_t cursor = 0;
+    while (cursor < max_stream) {
+        if (max_windows > 0 && static_cast<int>(packed_windows) >= max_windows) break;
+        const size_t batch = std::min(static_cast<size_t>(clip_len), max_stream - cursor);
+        std::vector<BufferedFrame> incoming(batch);
+        const auto tr0 = std::chrono::steady_clock::now();
+        size_t actually_read = 0;
+        for (size_t k = 0; k < batch; ++k) {
+            const size_t fidx = cursor + k;
+            incoming[k].idx = fidx;
+            if (!mkv_reader.read_next(incoming[k].rgba) || !drd.read_compressed(drd_in, fidx, incoming[k].drd_blob)) {
+                break;
+            }
+            ++actually_read;
+        }
+        t_read_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - tr0).count();
+        if (actually_read == 0) break;
+        incoming.resize(actually_read);
+        cursor += actually_read;
+
+        // Parallel DRD decompress + fused log16 + QC + disparity
+        const auto td0 = std::chrono::steady_clock::now();
+        parallel_for(incoming.size(), threads, [&](size_t k, unsigned tid) {
+            std::vector<uint8_t> shuf;
+            std::vector<float> raw;
+            if (!DrdIndex::decompress_to_f32(dctxs[tid], incoming[k].drd_blob, info.width, info.height, shuf, raw)) {
+                incoming[k].qc.passed = false;
+                return;
+            }
+            incoming[k].u16.resize(pixels);
+            incoming[k].disp.resize(pixels);
+            incoming[k].qc = convert_depth_f32_to_log16_and_qc(
+                raw.data(), info.width, info.height, info.clear_depth, mask_post_clear,
+                incoming[k].u16.data(), incoming[k].disp.data());
+            incoming[k].drd_blob.clear();
+            incoming[k].drd_blob.shrink_to_fit();
+        });
+        t_drd_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
+
+        for (auto& fr : incoming) {
+            if (!fr.qc.passed) {
+                ++qc_rejected;
+                run_buf.clear();
+                continue;
+            }
+            const auto& row = info.rows[fr.idx];
+            if (!run_buf.empty() && (row.dropped_since_prev > 0 || row.delta_ms > max_dt)) {
+                run_buf.clear();
+            }
+            run_buf.push_back(std::move(fr));
+
+            while (run_buf.size() >= static_cast<size_t>(clip_len)) {
+                if (!flush_window(0)) {
+                    std::fprintf(stderr, "Error writing micro-clip %zu for %s\n", packed_windows, clip_dir.string().c_str());
+                    finish_bg_enc();
+                    for (auto* d : dctxs) ZSTD_freeDCtx(d);
+                    return 1;
+                }
+                const size_t erase_n = std::min(static_cast<size_t>(clip_stride), run_buf.size());
+                run_buf.erase(run_buf.begin(), run_buf.begin() + static_cast<std::ptrdiff_t>(erase_n));
+                if (max_windows > 0 && static_cast<int>(packed_windows) >= max_windows) break;
+            }
+            if (max_windows > 0 && static_cast<int>(packed_windows) >= max_windows) break;
+        }
+    }
+
+    const bool final_ok = finish_bg_enc();
+    for (auto* d : dctxs) ZSTD_freeDCtx(d);
+    if (!final_ok) return 1;
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+    const size_t packed_frames = packed_windows * static_cast<size_t>(clip_len);
+    const double fps_eff = elapsed > 0 ? static_cast<double>(packed_frames) / elapsed : 0.0;
+    const double d_mbf = packed_frames ? (static_cast<double>(tot_depth_bytes.load()) / 1e6 / packed_frames) : 0.0;
+    const double c_mbf = packed_frames ? (static_cast<double>(tot_color_bytes.load()) / 1e6 / packed_frames) : 0.0;
+    std::printf("Packed %s: %zu micro-clips (%zuf) in %.2fs (%.1f fps) | qc_rej=%zu | depth=%.3f MB/f | color=%.3f MB/f | enc=%s\n",
+                clip_dir.filename().string().c_str(), packed_windows, packed_frames, elapsed, fps_eff,
+                qc_rejected, d_mbf, c_mbf, use_nvenc ? "h264_nvenc" : "libx264");
+    std::printf("  stage breakdown: mkv_read=%.2fs drd+log16=%.2fs fov=%.2fs (3x async enc overlapped)\n",
+                t_read_s, t_drd_s, t_fov_s);
+    return 0;
+}
+
+void print_usage() {
+    std::puts(
+        "Usage:\n"
+        "  drd_packer inspect <clip_dir> [--qc-stride 10] [--fov-pairs 16] [--fov-stride 3] [--threads N] [-v]\n"
+        "  drd_packer pack <clip_or_recordings_dir> --out <shards_dir> [--clip-len 24] [--clip-stride 24]\n"
+        "                  [--shard-mb 384] [--zstd-level 5] [--fov-step 2] [--max-windows 0] [--threads N]\n"
+        "                  [--software-encoder] [--keep-post-clear]");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        print_usage();
+        return 1;
+    }
+    const std::string cmd = argv[1];
+    const fs::path input_path = fs::u8path(argv[2]);
+    unsigned threads = std::max(1u, std::min(std::thread::hardware_concurrency(), 12u));
+
+    if (cmd == "inspect") {
+        int qc_stride = 10, fov_pairs = 16, fov_stride = 3;
+        bool verbose = false;
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--qc-stride" && i + 1 < argc) qc_stride = std::atoi(argv[++i]);
+            else if (a == "--fov-pairs" && i + 1 < argc) fov_pairs = std::atoi(argv[++i]);
+            else if (a == "--fov-stride" && i + 1 < argc) fov_stride = std::atoi(argv[++i]);
+            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::max(1, std::atoi(argv[++i])));
+            else if (a == "-v" || a == "--verbose") verbose = true;
+        }
+        return cmd_inspect(input_path, qc_stride, fov_pairs, fov_stride, verbose, threads);
+    }
+
+    if (cmd == "pack") {
+        fs::path out_dir;
+        int clip_len = 24, clip_stride = 24, zstd_level = 3, fov_step = 2, max_windows = 0;
+        double shard_mb = 384.0;
+        bool software_enc = false, mask_post_clear = true;
+        for (int i = 3; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--out" && i + 1 < argc) out_dir = fs::u8path(argv[++i]);
+            else if (a == "--clip-len" && i + 1 < argc) clip_len = std::max(4, std::atoi(argv[++i]));
+            else if (a == "--clip-stride" && i + 1 < argc) clip_stride = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--shard-mb" && i + 1 < argc) shard_mb = std::max(16.0, std::atof(argv[++i]));
+            else if (a == "--zstd-level" && i + 1 < argc) zstd_level = std::clamp(std::atoi(argv[++i]), 1, 19);
+            else if (a == "--fov-step" && i + 1 < argc) fov_step = std::max(1, std::atoi(argv[++i]));
+            else if (a == "--max-windows" && i + 1 < argc) max_windows = std::max(0, std::atoi(argv[++i]));
+            else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::max(1, std::atoi(argv[++i])));
+            else if (a == "--software-encoder") software_enc = true;
+            else if (a == "--keep-post-clear") mask_post_clear = false;
+        }
+        if (out_dir.empty()) {
+            std::fprintf(stderr, "--out <shards_dir> is required.\n");
+            return 1;
+        }
+
+        std::vector<fs::path> clips;
+        if (fs::is_regular_file(input_path / "clip_meta.json")) {
+            clips.push_back(input_path);
+        } else if (fs::is_directory(input_path)) {
+            for (const auto& entry : fs::directory_iterator(input_path)) {
+                if (entry.is_directory() && fs::is_regular_file(entry.path() / "clip_meta.json")) {
+                    clips.push_back(entry.path());
+                }
+            }
+            std::sort(clips.begin(), clips.end());
+        }
+        if (clips.empty()) {
+            std::fprintf(stderr, "No clips with clip_meta.json found under %s\n", input_path.string().c_str());
+            return 1;
+        }
+
+        fs::create_directories(out_dir);
+        const std::wstring ffmpeg = find_ffmpeg_exe();
+        ClipInfo probe_info;
+        load_clip_info(clips[0], probe_info);
+        const bool use_nvenc = !software_enc && probe_nvenc_444(ffmpeg, std::max(probe_info.width, 640u), std::max(probe_info.height, 480u));
+
+        ShardState shard;
+        shard.out_dir = out_dir;
+        shard.max_bytes = static_cast<uint64_t>(shard_mb * 1024.0 * 1024.0);
+        for (const auto& cd : clips) {
+            if (pack_one_clip(cd, shard, ffmpeg, use_nvenc, clip_len, clip_stride, zstd_level,
+                              fov_step, mask_post_clear, max_windows, threads) != 0) {
+                shard.tar.close();
+                return 1;
+            }
+        }
+        shard.tar.close();
+        std::printf("Wrote %zu WebDataset shard(s) to %s\n", shard.written_shards.size(), out_dir.string().c_str());
+        return 0;
+    }
+
+    print_usage();
+    return 1;
+}
