@@ -284,6 +284,53 @@ void test_adversarial_fuzz_invariants() {
             if (has_f[i]) CHECK(std::isfinite(fovs[i]));
         }
     }
+
+    // 6. Fused AVX2 convert_shuf4_to_shuf2_log16_and_qc parity vs scalar (both Reversed-Z and Forward-Z)
+    {
+        constexpr uint32_t W = 80, H = 64;
+        constexpr size_t N = W * H;
+        std::vector<float> raw(N);
+        for (size_t i = 0; i < N; ++i) {
+            if (i % 41 == 0) raw[i] = 0.0f;
+            else if (i % 53 == 0) raw[i] = 1.0f;
+            else if (i % 67 == 0) raw[i] = -0.25f;
+            else if (i % 97 == 0) raw[i] = std::numeric_limits<float>::quiet_NaN();
+            else raw[i] = 0.0005f + 0.99f * (static_cast<float>(i % 500) / 500.0f);
+        }
+        std::vector<uint8_t> shuf4(N * 4);
+        for (size_t i = 0; i < N; ++i) {
+            uint32_t b = 0; std::memcpy(&b, &raw[i], 4);
+            shuf4[i] = static_cast<uint8_t>(b & 0xFFu);
+            shuf4[N + i] = static_cast<uint8_t>((b >> 8) & 0xFFu);
+            shuf4[2 * N + i] = static_cast<uint8_t>((b >> 16) & 0xFFu);
+            shuf4[3 * N + i] = static_cast<uint8_t>((b >> 24) & 0xFFu);
+        }
+        for (float cd : {0.0f, 1.0f}) {
+            std::vector<uint16_t> u_scalar(N);
+            std::vector<float> d_scalar(N);
+            const auto qc_s = convert_depth_f32_to_log16_and_qc(raw.data(), W, H, cd, true, u_scalar.data(), d_scalar.data());
+            std::vector<uint8_t> u_lo(N), u_hi(N);
+            std::vector<float> d_half((W / 2) * (H / 2));
+            const auto qc_v = convert_shuf4_to_shuf2_log16_and_qc(shuf4.data(), W, H, cd, true, u_lo.data(), u_hi.data(), d_half.data());
+            CHECK(qc_s.passed == qc_v.passed);
+            CHECK(std::fabs(qc_s.sky_frac - qc_v.sky_frac) < 1e-5f);
+            CHECK(std::fabs(qc_s.invalid_frac - qc_v.invalid_frac) < 1e-5f);
+            for (size_t i = 0; i < N; ++i) {
+                const uint16_t qv = static_cast<uint16_t>(u_lo[i]) | (static_cast<uint16_t>(u_hi[i]) << 8);
+                if (u_scalar[i] == kLog16Sky || u_scalar[i] == kLog16Invalid) {
+                    CHECK(qv == u_scalar[i]);
+                } else {
+                    CHECK(std::abs(static_cast<int>(qv) - static_cast<int>(u_scalar[i])) <= 1);
+                }
+            }
+            for (uint32_t y = 0; y < H / 2; ++y) {
+                for (uint32_t x = 0; x < W / 2; ++x) {
+                    CHECK(std::fabs(d_half[y * (W / 2) + x] - d_scalar[(y * 2) * W + (x * 2)]) < 1e-6f);
+                }
+            }
+        }
+        CHECK(!convert_shuf4_to_shuf2_log16_and_qc(nullptr, 64, 64, 0.0f, true, nullptr, nullptr).passed);
+    }
     std::puts("[PASS] C++20 adversarial fuzz invariants");
 }
 

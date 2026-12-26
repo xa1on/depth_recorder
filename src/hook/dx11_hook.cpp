@@ -54,6 +54,9 @@ using PFN_DrawInstanced = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, UINT, U
 using PFN_DrawIndexedInstancedIndirect = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 using PFN_DrawInstancedIndirect = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11Buffer*, UINT);
 using PFN_ExecuteCommandList = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
+using PFN_DiscardResource = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11Resource*);
+using PFN_DiscardView = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11View*);
+using PFN_DiscardView1 = void(STDMETHODCALLTYPE*)(ID3D11DeviceContext1*, ID3D11View*, const D3D11_RECT*, UINT);
 
 PFN_Present oPresent = nullptr;
 PFN_Present1 oPresent1 = nullptr;
@@ -80,8 +83,15 @@ PFN_DrawInstanced oProtectedDrawInstanced = nullptr;
 PFN_DrawIndexedInstancedIndirect oProtectedDrawIndexedInstancedIndirect = nullptr;
 PFN_DrawInstancedIndirect oProtectedDrawInstancedIndirect = nullptr;
 PFN_ExecuteCommandList oProtectedExecuteCommandList = nullptr;
+PFN_DiscardResource oDiscardResource = nullptr;
+PFN_DiscardView oDiscardView = nullptr;
+PFN_DiscardView1 oDiscardView1 = nullptr;
+PFN_DiscardResource oProtectedDiscardResource = nullptr;
+PFN_DiscardView oProtectedDiscardView = nullptr;
+PFN_DiscardView1 oProtectedDiscardView1 = nullptr;
 
 std::atomic<bool> g_dxgi_hooks_installed{false};
+std::atomic<bool> g_dx11_logged_discard{false};
 alignas(64) std::atomic<ID3D11DeviceContext*> g_dx11_ctx_atomic{nullptr};
 alignas(64) std::atomic<uint32_t> g_dx11_pending_draws{0};
 
@@ -567,7 +577,13 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
             auto make_sampleable = [&](ID3D11Texture2D* tex) -> ID3D11Texture2D* {
                 D3D11_TEXTURE2D_DESC d{};
                 tex->GetDesc(&d);
-                if ((d.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && d.Format == to_typeless_depth(d.Format)) {
+                // Always copy live DSV textures out before SRV sampling inside SwapDeviceContextState:
+                // binding an active DSV directly as SRV under a swapped context state can skip NVIDIA
+                // Z-decompression and produce tiled corruption (clear_snap_tex has SRV-only bind flags,
+                // so it returns directly here and never aliases srv_copy_tex).
+                if ((d.BindFlags & D3D11_BIND_DEPTH_STENCIL) == 0 &&
+                    (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 &&
+                    d.Format == to_typeless_depth(d.Format)) {
                     return tex;
                 }
                 if (!g_dx11.srv_copy_tex || g_dx11.srv_copy_w != d.Width ||
@@ -580,6 +596,7 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
                     ctd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                     ctd.Usage = D3D11_USAGE_DEFAULT;
                     ctd.CPUAccessFlags = 0;
+                    ctd.MiscFlags = 0;
                     if (SUCCEEDED(g_dx11.device->CreateTexture2D(&ctd, nullptr, g_dx11.srv_copy_tex.GetAddressOf()))) {
                         g_dx11.srv_copy_w = d.Width;
                         g_dx11.srv_copy_h = d.Height;
@@ -679,6 +696,7 @@ void capture_frame(IDXGISwapChain* swap, SharedConfig* cfg, uint32_t write_slot,
                     rtd.Format = g_dx11.bb_format;
                     rtd.BindFlags = 0;
                     rtd.Usage = D3D11_USAGE_DEFAULT;
+                    rtd.MiscFlags = 0;
                     g_dx11.device->CreateTexture2D(&rtd, nullptr, g_dx11.color_resolve_tex.GetAddressOf());
                 }
                 if (g_dx11.color_resolve_tex) {
@@ -712,7 +730,7 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
     SharedConfig* cfg = g_config_view.get();
     const LONG generation = cfg ? cfg->capture_generation : -1;
     DXGI_SWAP_CHAIN_DESC scd{};
-    const bool desc_ok = SUCCEEDED(swap->GetDesc(&scd));
+    const bool desc_ok = get_swapchain_desc(swap, scd);
     const bool selected = desc_ok && register_and_is_selected_swapchain(cfg, reinterpret_cast<uint64_t>(swap),
                                                                         scd.BufferDesc.Width, scd.BufferDesc.Height, scd.OutputWindow);
     if (selected && g_dx11.owner != swap) {
@@ -1046,6 +1064,7 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
                     std_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
                     std_desc.Usage = D3D11_USAGE_DEFAULT;
                     std_desc.CPUAccessFlags = 0;
+                    std_desc.MiscFlags = 0;
                     g_dx11.device->CreateTexture2D(&std_desc, nullptr, g_dx11.clear_snap_tex.GetAddressOf());
                 }
                 if (g_dx11.clear_snap_tex) {
@@ -1060,6 +1079,63 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
     ForwardContextCall forward;
     auto original = variant == 1 ? oProtectedClearDSV : oClearDSV;
     original(ctx, dsv, flags, depth, stencil);
+}
+
+inline bool should_suppress_depth_discard(ID3D11DeviceContext1* ctx, ID3D11View* view, const char* op_name) {
+    if (!view || g_forwarding_context_call ||
+        static_cast<ID3D11DeviceContext*>(ctx) != g_dx11_ctx_atomic.load(std::memory_order_relaxed) ||
+        unload_requested().load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const SharedConfig* cfg = g_config_view.get();
+    if (!cfg || !cfg->depth_enabled || (!cfg->recording && !cfg->preview_enabled)) return false;
+    ComPtr<ID3D11DepthStencilView> dsv;
+    if (FAILED(view->QueryInterface(IID_PPV_ARGS(&dsv)))) return false;
+    if (!g_dx11_logged_discard.exchange(true, std::memory_order_relaxed)) {
+        log_push(g_config_view.get(), "DX11", "Suppressed %s on depth buffer during capture", op_name);
+    }
+    return true;
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDiscardView(ID3D11DeviceContext1* ctx, ID3D11View* view) {
+    DetourScope detour;
+    if (should_suppress_depth_discard(ctx, view, "DiscardView")) return;
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDiscardView : oDiscardView)(ctx, view);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDiscardView1(ID3D11DeviceContext1* ctx, ID3D11View* view,
+                                      const D3D11_RECT* rects, UINT num_rects) {
+    DetourScope detour;
+    if (should_suppress_depth_discard(ctx, view, "DiscardView1")) return;
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDiscardView1 : oDiscardView1)(ctx, view, rects, num_rects);
+}
+
+template<unsigned variant>
+void STDMETHODCALLTYPE hkDiscardResource(ID3D11DeviceContext1* ctx, ID3D11Resource* res) {
+    DetourScope detour;
+    const SharedConfig* cfg = g_config_view.get();
+    if (res && !g_forwarding_context_call &&
+        static_cast<ID3D11DeviceContext*>(ctx) == g_dx11_ctx_atomic.load(std::memory_order_relaxed) &&
+        !unload_requested().load(std::memory_order_relaxed) &&
+        cfg && cfg->depth_enabled && (cfg->recording || cfg->preview_enabled)) {
+        ComPtr<ID3D11Texture2D> tex;
+        if (SUCCEEDED(res->QueryInterface(IID_PPV_ARGS(&tex)))) {
+            D3D11_TEXTURE2D_DESC td{};
+            tex->GetDesc(&td);
+            if ((td.BindFlags & D3D11_BIND_DEPTH_STENCIL) != 0) {
+                if (!g_dx11_logged_discard.exchange(true, std::memory_order_relaxed)) {
+                    log_push(g_config_view.get(), "DX11", "Suppressed DiscardResource on depth buffer during capture");
+                }
+                return;
+            }
+        }
+    }
+    ForwardContextCall forward;
+    (variant == 1 ? oProtectedDiscardResource : oDiscardResource)(ctx, res);
 }
 
 } // namespace
@@ -1143,6 +1219,19 @@ bool install_dx11_hooks() {
     MH_CreateHook(viewport, reinterpret_cast<void*>(hkRSSetViewports<0>), reinterpret_cast<void**>(&oRSSetViewports));
     MH_CreateHook(clear, reinterpret_cast<void*>(hkClearDSV<0>), reinterpret_cast<void**>(&oClearDSV));
     MH_CreateHook(exec_cl, reinterpret_cast<void*>(hkExecuteCommandList<0>), reinterpret_cast<void**>(&oExecuteCommandList));
+    ComPtr<ID3D11DeviceContext1> ctx1;
+    void* discard_res = nullptr;
+    void* discard_view = nullptr;
+    void* discard_view1 = nullptr;
+    if (SUCCEEDED(ctx.As(&ctx1))) {
+        void** ctx1_vt = *reinterpret_cast<void***>(ctx1.Get());
+        discard_res = ctx1_vt[117];
+        discard_view = ctx1_vt[118];
+        discard_view1 = ctx1_vt[133];
+        MH_CreateHook(discard_res, reinterpret_cast<void*>(hkDiscardResource<0>), reinterpret_cast<void**>(&oDiscardResource));
+        MH_CreateHook(discard_view, reinterpret_cast<void*>(hkDiscardView<0>), reinterpret_cast<void**>(&oDiscardView));
+        MH_CreateHook(discard_view1, reinterpret_cast<void*>(hkDiscardView1<0>), reinterpret_cast<void**>(&oDiscardView1));
+    }
     ComPtr<ID3D11Multithread> threading;
     if (SUCCEEDED(ctx.As(&threading))) {
         // The runtime can replace these dispatch entries in place.
@@ -1158,6 +1247,12 @@ bool install_dx11_hooks() {
         if (protected_vt[44] != viewport) MH_CreateHook(protected_vt[44], reinterpret_cast<void*>(hkRSSetViewports<1>), reinterpret_cast<void**>(&oProtectedRSSetViewports));
         if (protected_vt[53] != clear) MH_CreateHook(protected_vt[53], reinterpret_cast<void*>(hkClearDSV<1>), reinterpret_cast<void**>(&oProtectedClearDSV));
         if (protected_vt[58] != exec_cl) MH_CreateHook(protected_vt[58], reinterpret_cast<void*>(hkExecuteCommandList<1>), reinterpret_cast<void**>(&oProtectedExecuteCommandList));
+        if (ctx1) {
+            const auto protected_vt1 = *reinterpret_cast<void***>(ctx1.Get());
+            if (protected_vt1[117] != discard_res) MH_CreateHook(protected_vt1[117], reinterpret_cast<void*>(hkDiscardResource<1>), reinterpret_cast<void**>(&oProtectedDiscardResource));
+            if (protected_vt1[118] != discard_view) MH_CreateHook(protected_vt1[118], reinterpret_cast<void*>(hkDiscardView<1>), reinterpret_cast<void**>(&oProtectedDiscardView));
+            if (protected_vt1[133] != discard_view1) MH_CreateHook(protected_vt1[133], reinterpret_cast<void*>(hkDiscardView1<1>), reinterpret_cast<void**>(&oProtectedDiscardView1));
+        }
         threading->SetMultithreadProtected(old);
     }
     return MH_EnableHook(MH_ALL_HOOKS) == MH_OK;
@@ -1167,6 +1262,7 @@ void remove_dx11_hooks() {
     std::lock_guard lock(g_mutex);
     g_dx11_ctx_atomic.store(nullptr, std::memory_order_release);
     g_dx11_pending_draws.store(0, std::memory_order_relaxed);
+    g_dx11_logged_discard.store(false, std::memory_order_relaxed);
     release_size_dependent();
     g_dx11 = Dx11State{};
     g_dxgi_hooks_installed.store(false, std::memory_order_release);

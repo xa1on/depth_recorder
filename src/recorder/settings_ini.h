@@ -29,6 +29,7 @@ inline void load_settings_ini(RecorderAppState& app, SharedConfig* cfg, const st
     app.dev_mode = GetPrivateProfileIntW(L"Settings", L"DevMode", 0, ini.c_str()) != 0;
     app.auto_pack_ml = GetPrivateProfileIntW(L"Settings", L"AutoPackML", 0, ini.c_str()) != 0;
     app.auto_delete_raw_clip = GetPrivateProfileIntW(L"Settings", L"AutoDeleteRawClip", 0, ini.c_str()) != 0;
+    app.auto_config_all_passes = GetPrivateProfileIntW(L"Settings", L"AutoConfigAllPasses", 0, ini.c_str()) != 0;
     app.h264_quality = std::clamp<uint32_t>(GetPrivateProfileIntW(L"Settings", L"H264Quality", 85, ini.c_str()), 1, 100);
     if (GetPrivateProfileStringW(L"Settings", L"ExtraFFmpegFlags", L"", buf, 512, ini.c_str()) > 0) {
         app.extra_ffmpeg_flags = buf;
@@ -60,6 +61,7 @@ inline void save_settings_ini(const RecorderAppState& app, const SharedConfig* c
     WritePrivateProfileStringW(L"Settings", L"DevMode", app.dev_mode ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"AutoPackML", app.auto_pack_ml ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"AutoDeleteRawClip", app.auto_delete_raw_clip ? L"1" : L"0", ini.c_str());
+    WritePrivateProfileStringW(L"Settings", L"AutoConfigAllPasses", app.auto_config_all_passes ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"H264Quality", std::to_wstring(app.h264_quality).c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"ExtraFFmpegFlags", app.extra_ffmpeg_flags.c_str(), ini.c_str());
     WritePrivateProfileStringW(L"Settings", L"RecordHotkeyVK", std::to_wstring(app.hotkey_record_vk).c_str(), ini.c_str());

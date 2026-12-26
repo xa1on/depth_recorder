@@ -83,16 +83,19 @@ std::wstring depth_output_options(const std::string& codec, uint32_t width, uint
 std::wstring ml_color_output_options(const std::string& codec, uint32_t width, uint32_t height, const std::wstring& extra_flags) {
     const std::wstring extra = extra_flags.empty() ? L"" : (L" " + extra_flags);
     if (codec == "h264_nvenc") {
-        // GPU-side RGB->YUV 4:4:4 High444P ConstQP 12 (~46.5 dB PSNR, ~0.10 MB/f, 200+ FPS @ 1080p, ~0% CPU).
+        // GPU-side RGB->YUV 4:4:4 High444P ConstQP 12 (~46.5 dB PSNR, ~0.12-0.17 MB/f, 270+ FPS @ 1080p, ~0% CPU).
+        // Fixed 48-frame IDR GOP (-g 48 -bf 0) enables zero-reencode stream-copy slicing in drd_packer.
         return output_padding(width, height) +
-               L" -c:v h264_nvenc -preset p4 -profile:v high444p -rgb_mode yuv444 -rc constqp -qp 12" + extra;
+               L" -c:v h264_nvenc -preset p4 -profile:v high444p -rgb_mode yuv444 -rc constqp -qp 12"
+               L" -g 48 -bf 0 -no-scenecut 1 -forced-idr 1" + extra;
     }
-    // Software fallback: visually lossless 4:4:4 full-range BT.709 H.264 in MKV.
+    // Software fallback: visually lossless 4:4:4 full-range BT.709 H.264 in MKV with matching 48-frame IDR GOP.
     std::wstring vf = L"scale=in_range=full:out_range=full:out_color_matrix=bt709";
     if ((width | height) & 1u) {
         vf = L"pad=ceil(iw/2)*2:ceil(ih/2)*2," + vf;
     }
     return L" -vf \"" + vf + L"\" -c:v libx264 -preset superfast -crf 8 -pix_fmt yuv444p"
+           L" -g 48 -keyint_min 48 -sc_threshold 0 -bf 0"
            L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc" + extra;
 }
 

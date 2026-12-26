@@ -56,6 +56,7 @@ struct RecorderAppState {
     bool dev_mode = false;
     bool auto_pack_ml = false;
     bool auto_delete_raw_clip = false;
+    bool auto_config_all_passes = false;
     std::string game_name_override;
     std::atomic<uint32_t> h264_quality{85};
     UINT hotkey_record_vk = VK_F9;
@@ -84,6 +85,14 @@ struct RecorderAppState {
     uint32_t preview_h = 0;
     uint32_t preview_source_w = 0;
     uint32_t preview_source_h = 0;
+    std::vector<float> preview_raw_depth;
+    uint32_t preview_raw_w = 0;
+    uint32_t preview_raw_h = 0;
+    bool preview_raw_is_linearized = false;
+    float preview_clear_depth = 0.0f;
+    bool preview_has_clear_depth = false;
+    LONG preview_generation = -1;
+    uint64_t preview_seq = 0;
 };
 
 bool start_recording(RecorderAppState& app, bool require_ready = true);

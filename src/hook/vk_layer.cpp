@@ -96,6 +96,7 @@ struct ImageInfo {
     bool sampleable = false;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     VkImageLayout last_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    float last_clear_depth = std::numeric_limits<float>::quiet_NaN();
 };
 
 struct ImageViewInfo {
@@ -749,6 +750,33 @@ VkResult create_render_pass_common(VkDevice device, const CreateInfoT* pCreateIn
     DeviceData* dev = find_device(device);
     if (!dev || !(dev->*fn_member)) return VK_ERROR_INITIALIZATION_FAILED;
 
+    // Force STORE_OP_STORE on depth attachments so drivers do not discard depth contents
+    // at vkCmdEndRenderPass before our vkQueuePresentKHR readback (e.g. Minecraft VulkanMod).
+    CreateInfoT mod_ci{};
+    using AttachT = std::remove_const_t<std::remove_pointer_t<decltype(pCreateInfo->pAttachments)>>;
+    std::vector<AttachT> mod_atts;
+    if (pCreateInfo && pCreateInfo->attachmentCount > 0 && pCreateInfo->pAttachments) {
+        bool need_mod = false;
+        for (uint32_t i = 0; i < pCreateInfo->attachmentCount; ++i) {
+            if (is_depth_format(pCreateInfo->pAttachments[i].format) &&
+                pCreateInfo->pAttachments[i].storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+                need_mod = true;
+                break;
+            }
+        }
+        if (need_mod) {
+            mod_ci = *pCreateInfo;
+            mod_atts.assign(pCreateInfo->pAttachments, pCreateInfo->pAttachments + pCreateInfo->attachmentCount);
+            for (auto& a : mod_atts) {
+                if (is_depth_format(a.format) && a.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+                    a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                }
+            }
+            mod_ci.pAttachments = mod_atts.data();
+            pCreateInfo = &mod_ci;
+        }
+    }
+
     const VkResult res = (dev->*fn_member)(device, pCreateInfo, pAllocator, pRenderPass);
     if (res == VK_SUCCESS && pRenderPass && *pRenderPass && pCreateInfo) {
         int32_t d_idx = -1;
@@ -1025,8 +1053,7 @@ static void track_render_pass_depth(DeviceData* dev, VkCommandBuffer cmd, const 
     if (iit != dev->images.end() && iit->second.is_depth && iit->second.sampleable) {
         if (rpit->second.depth_clears_on_load) {
             if (info->pClearValues && static_cast<uint32_t>(d_idx) < info->clearValueCount) {
-                dev->observed_clear_depth = info->pClearValues[d_idx].depthStencil.depth;
-                dr::write_observed_clear_depth(g_config_view.get(), dev->observed_clear_depth);
+                iit->second.last_clear_depth = info->pClearValues[d_idx].depthStencil.depth;
             }
             maybe_snapshot_before_vk_clear(dev, cmd, depth_img, iit->second, iit->second.last_layout);
             dev->heuristic.record_clear(handle_id(depth_img), iit->second.width, iit->second.height, dev->swap_w, dev->swap_h);
@@ -1275,8 +1302,7 @@ static void track_dynamic_rendering_depth(DeviceData* dev, VkCommandBuffer cmd, 
     auto iit = dev->images.find(depth_img);
     if (iit != dev->images.end() && iit->second.is_depth && iit->second.sampleable) {
         if (info->pDepthAttachment->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-            dev->observed_clear_depth = info->pDepthAttachment->clearValue.depthStencil.depth;
-            dr::write_observed_clear_depth(g_config_view.get(), dev->observed_clear_depth);
+            iit->second.last_clear_depth = info->pDepthAttachment->clearValue.depthStencil.depth;
             maybe_snapshot_before_vk_clear(dev, cmd, depth_img, iit->second, iit->second.last_layout);
             dev->heuristic.record_clear(handle_id(depth_img), iit->second.width, iit->second.height, dev->swap_w, dev->swap_h);
         }
@@ -1308,6 +1334,16 @@ void begin_rendering_common(VkCommandBuffer commandBuffer, const VkRenderingInfo
         std::lock_guard lock(g_mutex);
         track_dynamic_rendering_depth(dev, commandBuffer, pRenderingInfo);
     }
+    VkRenderingInfo mod_ri{};
+    VkRenderingAttachmentInfo mod_depth{};
+    if (pRenderingInfo && pRenderingInfo->pDepthAttachment &&
+        pRenderingInfo->pDepthAttachment->storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        mod_ri = *pRenderingInfo;
+        mod_depth = *pRenderingInfo->pDepthAttachment;
+        mod_depth.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        mod_ri.pDepthAttachment = &mod_depth;
+        pRenderingInfo = &mod_ri;
+    }
     if (dev && (dev->*fn_member)) (dev->*fn_member)(commandBuffer, pRenderingInfo);
 }
 
@@ -1336,13 +1372,12 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdClearAttachments(
         }
         if (clears_depth && dev->swap_w > 0) {
             // ponytail: vkCmdClearAttachments executes inside an active VkRenderPass where vkCmdCopyImage is illegal;
-            // we record clear_depth telemetry here without injecting an invalid mid-pass copy barrier.
-            dev->observed_clear_depth = clear_d;
-            dr::write_observed_clear_depth(g_config_view.get(), clear_d);
+            // we record per-image clear_depth telemetry here without injecting an invalid mid-pass copy barrier.
             auto dit = dev->cmd_active_depth.find(commandBuffer);
             if (dit != dev->cmd_active_depth.end()) {
                 auto iit = dev->images.find(dit->second);
                 if (iit != dev->images.end()) {
+                    iit->second.last_clear_depth = clear_d;
                     dev->heuristic.record_clear(handle_id(dit->second),
                                                 iit->second.width, iit->second.height,
                                                 dev->swap_w, dev->swap_h);
@@ -1363,8 +1398,7 @@ VKAPI_ATTR void VKAPI_CALL hook_vkCmdClearDepthStencilImage(
         std::lock_guard lock(g_mutex);
         auto iit = dev->images.find(image);
         if (iit != dev->images.end() && iit->second.is_depth && dev->swap_w > 0) {
-            dev->observed_clear_depth = pDepthStencil->depth;
-            dr::write_observed_clear_depth(g_config_view.get(), pDepthStencil->depth);
+            iit->second.last_clear_depth = pDepthStencil->depth;
             maybe_snapshot_before_vk_clear(dev, commandBuffer, image, iit->second, imageLayout);
             dev->heuristic.record_clear(handle_id(image), iit->second.width, iit->second.height, dev->swap_w, dev->swap_h);
         }
@@ -1539,6 +1573,8 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
                             VkImage depth_img = handle_from_id<VkImage>(cand.key);
                             auto iit = dev->images.find(depth_img);
                             if (iit != dev->images.end() && iit->second.sampleable) {
+                                dev->observed_clear_depth = iit->second.last_clear_depth;
+                                dr::write_observed_clear_depth(cfg, dev->observed_clear_depth);
                                 depth_src_w = iit->second.width;
                                 depth_src_h = iit->second.height;
                                 depth_src_fmt = static_cast<uint32_t>(iit->second.format);
@@ -1765,13 +1801,12 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
                         dev->slots.slots[write_slot].pending = false;
                     }
                 }
-
-                dev->frame_idx++;
-                dev->heuristic.end_frame_prune();
-                dev->heuristic.begin_frame(dev->frame_idx);
-                dev->clear_snap_valid_this_frame = false;
             }
         }
+        dev->frame_idx++;
+        dev->heuristic.end_frame_prune();
+        dev->heuristic.begin_frame(dev->frame_idx);
+        dev->clear_snap_valid_this_frame = false;
     }
 
     return dev->QueuePresentKHR(queue, submitted_internal ? &modified_present : pPresentInfo);

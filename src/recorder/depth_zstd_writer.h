@@ -113,16 +113,14 @@ public:
             file_.close();
             return false;
         }
-        // ponytail: nbWorkers=0 runs Zstd single-threaded on our dedicated async worker_ thread
-        // (~134 FPS at 1080p, ~75 FPS at 1440p) to leave 4 CPU cores free for CPU-bound 300+ FPS games.
-        // Upgrade to nbWorkers=2 if targeting 4K60 depth capture.
-        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, level);
-        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_nbWorkers, 0);
-
         width_ = width;
         height_ = height;
         pixels_ = static_cast<size_t>(width) * height;
         frame_bytes_ = pixels_ * 4;
+        // nbWorkers=0 at <=1080p (~134 FPS) leaves CPU cores free for 300+ FPS games;
+        // nbWorkers=2 above 1080p (1440p/4K) keeps live depth compression >150 FPS with zero drops.
+        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, level);
+        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_nbWorkers, pixels_ > 2'500'000 ? 2 : 0);
         frame_count_ = 0;
         stopping_ = false;
         worker_failed_ = false;

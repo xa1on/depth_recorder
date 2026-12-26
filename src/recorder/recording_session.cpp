@@ -40,21 +40,31 @@ void update_preview(RecorderAppState& app, const FrameHeader& hdr, const uint8_t
     const auto mode = static_cast<DepthMode>(hdr.depth_mode);
     const bool gray = mode == DepthMode::Gray8;
     const bool raw_f32 = mode == DepthMode::RawFloat32;
+    const bool rgb24 = mode == DepthMode::Rgb24Lossless;
+    const bool phase = mode == DepthMode::ColorPhase;
     const SharedConfig* cfg = app.config_view.get();
     const bool do_lin = cfg ? (cfg->linearize != 0) : true;
     const bool rev_z = cfg ? (cfg->reversed_z != 0) : true;
     const float z_near = read_z_near(cfg);
     const float z_far = read_z_far(cfg);
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * height * 4);
+    constexpr uint32_t raw_sub = 4;
+    const uint32_t raw_w = (width + raw_sub - 1) / raw_sub;
+    const uint32_t raw_h = (height + raw_sub - 1) / raw_sub;
+    std::vector<float> raw_grid(static_cast<size_t>(raw_w) * raw_h, 0.0f);
     for (uint32_t y = 0; y < height; ++y) {
+        const bool take_row = (y % raw_sub) == 0;
+        const uint32_t ry = y / raw_sub;
         for (uint32_t x = 0; x < width; ++x) {
             const size_t source = static_cast<size_t>(y * step) * hdr.width + x * step;
             const auto* d = depth + source * (gray ? 1 : 4);
             auto* p = pixels.data() + (static_cast<size_t>(y) * width + x) * 4;
+            float sample = 0.0f;
             if (raw_f32) {
                 float val = 0.0f;
                 std::memcpy(&val, d, sizeof(float));
                 const float mag = std::fabs(val);
+                sample = mag;
                 const float shown = do_lin ? linearize_depth(mag, z_near, z_far, rev_z) : saturate(mag);
                 const uint8_t u = to_u8(shown);
                 p[0] = p[1] = p[2] = u;
@@ -64,9 +74,18 @@ void update_preview(RecorderAppState& app, const FrameHeader& hdr, const uint8_t
                 p[1] = gray ? d[0] : d[1];
                 p[2] = d[0];
                 p[3] = 255;
+                if (take_row && (x % raw_sub) == 0) {
+                    if (rgb24) sample = decode_rgb24(d[0], d[1], d[2]);
+                    else if (phase) sample = decode_color_phase(d[0], d[1], d[2]);
+                    else sample = static_cast<float>(d[0]) / 255.0f;
+                }
+            }
+            if (take_row && (x % raw_sub) == 0) {
+                raw_grid[static_cast<size_t>(ry) * raw_w + (x / raw_sub)] = sample;
             }
         }
     }
+    const bool raw_is_lin = (gray || phase) && do_lin;
     std::lock_guard lock(app.preview_mutex);
     if (!app.show_preview || app.config_view.get()->capture_generation != hdr.capture_generation) return;
     app.preview_w = width;
@@ -74,6 +93,14 @@ void update_preview(RecorderAppState& app, const FrameHeader& hdr, const uint8_t
     app.preview_source_w = hdr.width;
     app.preview_source_h = hdr.height;
     app.preview_bgra.swap(pixels);
+    app.preview_raw_depth.swap(raw_grid);
+    app.preview_raw_w = raw_w;
+    app.preview_raw_h = raw_h;
+    app.preview_raw_is_linearized = raw_is_lin;
+    app.preview_has_clear_depth = std::isfinite(hdr.clear_depth_value);
+    app.preview_clear_depth = hdr.clear_depth_value;
+    app.preview_generation = hdr.capture_generation;
+    app.preview_seq++;
 }
 
 bool accept_preview(RecorderAppState& app, SharedConfig& cfg, const FrameHeader& hdr) {
@@ -721,7 +748,7 @@ void autopack_loop(RecorderAppState& app) {
                     final_status = L"Packed " + clip_name + L" (" + std::to_wstring(last_enc_done) + L" clips) \u2014 delete failed";
                 }
             } else if (delete_raw && last_enc_done == 0) {
-                app.log.write_w("PACK", L"Packed 0 valid clips for " + clip_name + L" — keeping raw folder to prevent data loss");
+                app.log.write_w("PACK", L"Packed 0 valid clips for " + clip_name + L" -- keeping raw folder to prevent data loss");
                 final_status = L"Packed " + clip_name + L" (0 valid clips) \u2014 kept raw folder";
             } else {
                 final_status = L"Packed " + clip_name + L" (" + std::to_wstring(last_enc_done) + L" clips)";

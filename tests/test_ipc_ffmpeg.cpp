@@ -326,6 +326,66 @@ void test_depth_selection_and_config_atomics() {
                                                     fixed_raw.z_near, fixed_raw.z_far, fixed_raw.reversed_z);
         CHECK(fixed_raw.linearize && fixed_raw.reversed_z);
         CHECK(std::fabs(after_raw - 0.5f) < 0.05f);
+        // Observed clear_depth overrides API heuristic (e.g. DX11 ANGLE WebGL Forward-Z clear=1.0, OpenGL Rev-Z clear=0.0).
+        const auto dx11_fwd = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, {}, 1.0f);
+        CHECK(!dx11_fwd.reversed_z);
+        const auto gl_rev = dr::compute_auto_depth_config(2, true, false, 0.5f, 150.0f, {}, 0.0f);
+        CHECK(gl_rev.reversed_z);
+
+        // Permutation search (backend-agnostic) must distinguish Forward-Z, Reversed-Z, already-linear,
+        // and rank a real 3D scene decisively above blank, 2D binary HUD, and random noise passes.
+        const uint32_t gw = 64, gh = 36;
+        auto make_3d_scene = [&](bool reversed_z, float zn, float zf) {
+            std::vector<float> buf(gw * gh);
+            for (uint32_t y = 0; y < gh; ++y) {
+                for (uint32_t x = 0; x < gw; ++x) {
+                    if (y < gh / 3) {
+                        buf[y * gw + x] = reversed_z ? 0.0f : 1.0f; // sky
+                    } else {
+                        const float t = static_cast<float>(y - gh / 3) / static_cast<float>(gh - gh / 3);
+                        const float wall = 0.85f + 0.15f * std::sin(static_cast<float>(x) * 0.25f);
+                        const float z = zn + (zf - zn) * std::clamp((1.0f - t) * wall, 0.02f, 0.98f);
+                        const float d_fwd = (zf * (z - zn)) / (z * (zf - zn));
+                        buf[y * gw + x] = reversed_z ? (1.0f - d_fwd) : d_fwd;
+                    }
+                }
+            }
+            return buf;
+        };
+        const auto fwd_scene = make_3d_scene(false, 0.05f, 200.0f);
+        // Even with a misleading observed_clear_depth=0.0, real Forward-Z spread must win!
+        const auto fwd_res = dr::search_best_depth_config(fwd_scene.data(), gw, gh, 0.0f);
+        CHECK(fwd_res.linearize && !fwd_res.reversed_z && fwd_res.score > 2.0f);
+
+        const auto rev_scene = make_3d_scene(true, 0.1f, 500.0f);
+        // Even with a misleading observed_clear_depth=1.0, real Reversed-Z spread must win!
+        const auto rev_res = dr::search_best_depth_config(rev_scene.data(), gw, gh, 1.0f);
+        CHECK(rev_res.linearize && rev_res.reversed_z && rev_res.score > 2.0f);
+
+        std::vector<float> lin_scene(gw * gh);
+        for (uint32_t y = 0; y < gh; ++y)
+            for (uint32_t x = 0; x < gw; ++x)
+                lin_scene[y * gw + x] = 0.08f + 0.84f * (static_cast<float>(y) / static_cast<float>(gh - 1));
+        const auto lin_res = dr::search_best_depth_config(lin_scene.data(), gw, gh);
+        CHECK(!lin_res.linearize && lin_res.score > 2.0f);
+
+        std::vector<float> blank_pass(gw * gh, 1.0f);
+        std::vector<float> hud_pass(gw * gh, 1.0f);
+        for (uint32_t y = 30; y < 34; ++y)
+            for (uint32_t x = 10; x < 54; ++x)
+                hud_pass[y * gw + x] = 0.25f;
+        std::vector<float> noise_pass(gw * gh);
+        uint32_t rng = 0x12345678u;
+        for (float& v : noise_pass) {
+            rng = rng * 1664525u + 1013904223u;
+            v = static_cast<float>(rng & 0xFFFFu) / 65535.0f;
+        }
+        const auto blank_res = dr::search_best_depth_config(blank_pass.data(), gw, gh);
+        const auto hud_res = dr::search_best_depth_config(hud_pass.data(), gw, gh);
+        const auto noise_res = dr::search_best_depth_config(noise_pass.data(), gw, gh);
+        CHECK(blank_res.score == 0.0f);
+        CHECK(fwd_res.score > hud_res.score * 3.0f);
+        CHECK(fwd_res.score > noise_res.score * 2.0f);
     }
 
     // Initial cycle_depth_seq sync on newly attached hook must NOT advance depth candidate.
@@ -600,6 +660,17 @@ void test_preview_extent() {
         CHECK(!s3.dev_mode && c3.depth_mode == 0 && c3.ml_capture_mode == 0);
         std::error_code ec;
         std::filesystem::remove(ini_path, ec);
+    }
+
+    // Regression: flip_depth_y inverts source_scale_y and shifts source_top cleanly for ANGLE/WebGL depth.
+    {
+        dr::SharedConfig c_flip{};
+        c_flip.flip_depth_y = 1;
+        const auto p = dr::make_depth_convert_params(1920, 1080, 1920, 1080, 3, &c_flip);
+        CHECK(std::fabs(p.source_scale_y + 1.0f) < 1e-6f);
+        CHECK(std::fabs(p.source_top - 1080.0f) < 1e-5f);
+        CHECK(static_cast<int>((0.0f + 0.5f) * p.source_scale_y + p.source_top) == 1079);
+        CHECK(static_cast<int>((1079.0f + 0.5f) * p.source_scale_y + p.source_top) == 0);
     }
 }
 

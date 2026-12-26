@@ -795,40 +795,90 @@ inline PairFovEstimate solve_fov_from_correspondences(
     return out;
 }
 
-// End-to-end FOV solve from a pair of full-res (RGB24, disparity_f32) frames.
-inline PairFovEstimate solve_pair_fov(
-    const uint8_t* rgb0,
+struct GrayPyramid {
+    std::array<detail::GrayImage, 4> levels;
+    bool valid() const { return levels[0].w >= 16 && levels[0].h >= 16 && !levels[0].data.empty(); }
+};
+
+inline GrayPyramid build_gray_pyramid_from_half_u8(const uint8_t* gray_half, int half_w, int half_h) {
+    GrayPyramid p;
+    if (!gray_half || half_w < 16 || half_h < 16) return p;
+    p.levels[0].w = half_w;
+    p.levels[0].h = half_h;
+    const size_t n = static_cast<size_t>(half_w) * half_h;
+    p.levels[0].data.resize(n);
+    for (size_t i = 0; i < n; ++i) p.levels[0].data[i] = static_cast<float>(gray_half[i]);
+    for (int l = 1; l < 4; ++l) p.levels[l] = detail::downsample_2x(p.levels[l - 1]);
+    return p;
+}
+
+inline GrayPyramid build_gray_pyramid_from_y_plane(const uint8_t* y_full, int width, int height) {
+    GrayPyramid p;
+    if (!y_full || width < 32 || height < 32) return p;
+    const int hw = width / 2, hh = height / 2;
+    p.levels[0].w = hw;
+    p.levels[0].h = hh;
+    p.levels[0].data.resize(static_cast<size_t>(hw) * hh);
+    for (int y = 0; y < hh; ++y) {
+        const uint8_t* r0 = y_full + static_cast<size_t>(2 * y) * width;
+        const uint8_t* r1 = y_full + static_cast<size_t>(2 * y + 1) * width;
+        float* dst = p.levels[0].data.data() + static_cast<size_t>(y) * hw;
+        for (int x = 0; x < hw; ++x) {
+            const int x2 = 2 * x;
+            dst[x] = 0.25f * static_cast<float>(static_cast<int>(r0[x2]) + r0[x2 + 1] + r1[x2] + r1[x2 + 1]);
+        }
+    }
+    for (int l = 1; l < 4; ++l) p.levels[l] = detail::downsample_2x(p.levels[l - 1]);
+    return p;
+}
+
+inline GrayPyramid build_gray_pyramid_from_rgb(const uint8_t* rgb, int width, int height, int rgb_bpp = 3) {
+    GrayPyramid p;
+    if (!rgb || width < 32 || height < 32 || (rgb_bpp != 3 && rgb_bpp != 4)) return p;
+    p.levels[0] = detail::rgb_to_half_gray(rgb, width, height, rgb_bpp);
+    for (int l = 1; l < 4; ++l) p.levels[l] = detail::downsample_2x(p.levels[l - 1]);
+    return p;
+}
+
+// Fast FOV solve from prebuilt 4-level grayscale pyramids + either full-res or half-res disparity maps.
+// Sharing cached pyramids across overlapping pairs cuts pyramid construction work in half.
+inline PairFovEstimate solve_pair_fov_from_pyramids(
+    const GrayPyramid& p0,
     const float* disp0,
-    const uint8_t* rgb1,
+    const GrayPyramid& p1,
     const float* disp1,
-    int width,
-    int height,
-    int rgb_bpp = 3,
+    int full_width,
+    int full_height,
+    int disp_width,
+    int disp_height,
     bool allow_finite_far = true,
     uint32_t seed = 0) {
-    if (!rgb0 || !disp0 || !rgb1 || !disp1 || width < 32 || height < 32 || (rgb_bpp != 3 && rgb_bpp != 4)) {
+    if (!p0.valid() || !p1.valid() || !disp0 || !disp1 || full_width < 32 || full_height < 32 ||
+        disp_width < 16 || disp_height < 16) {
         PairFovEstimate e{};
         e.reason = "invalid_image";
         return e;
     }
-    // 1. Build 4-level grayscale pyramids at half resolution (960x540 for 1080p)
-    std::array<detail::GrayImage, 4> pyr0, pyr1;
-    pyr0[0] = detail::rgb_to_half_gray(rgb0, width, height, rgb_bpp);
-    pyr1[0] = detail::rgb_to_half_gray(rgb1, width, height, rgb_bpp);
-    for (int l = 1; l < 4; ++l) {
-        pyr0[l] = detail::downsample_2x(pyr0[l - 1]);
-        pyr1[l] = detail::downsample_2x(pyr1[l - 1]);
-    }
-
+    const auto& pyr0 = p0.levels;
+    const auto& pyr1 = p1.levels;
     const int sw = pyr0[0].w;
     const int sh = pyr0[0].h;
+    const bool half_disp = (disp_width == sw && disp_height == sh);
+
+    auto disp_coord = [&](int hx, int hy, int& dx, int& dy) {
+        dx = half_disp ? hx : (hx * 2);
+        dy = half_disp ? hy : (hy * 2);
+    };
 
     // 2. Compute far 5% plateau cutoff on valid interior disparity
     std::vector<float> v_vals;
     v_vals.reserve(4096);
     for (int y = sh / 10; y < (sh * 86) / 100; y += 4) {
         for (int x = sw / 25; x < (sw * 96) / 100; x += 4) {
-            const float d = disp0[static_cast<size_t>(y * 2) * width + (x * 2)];
+            int dx = 0, dy = 0;
+            disp_coord(x, y, dx, dy);
+            if (dx >= disp_width || dy >= disp_height) continue;
+            const float d = disp0[static_cast<size_t>(dy) * disp_width + dx];
             if (std::isfinite(d) && d > 1e-6f) v_vals.push_back(d);
         }
     }
@@ -847,7 +897,6 @@ inline PairFovEstimate solve_pair_fov(
     const int x_lo = std::max(8, (sw * 3) / 100);
     const int x_hi = std::min(sw - 8, (sw * 97) / 100);
 
-    // Compute Sobel gradients & 3x3 structure tensor on valid interior pixels
     struct Corner { float x, y, score; };
     std::vector<Corner> cands;
     cands.reserve(2048);
@@ -855,20 +904,22 @@ inline PairFovEstimate solve_pair_fov(
 
     for (int y = y_lo; y < y_hi; y += 2) {
         for (int x = x_lo; x < x_hi; x += 2) {
-            const int fx = x * 2, fy = y * 2;
-            const float d = disp0[static_cast<size_t>(fy) * width + fx];
-            if (d <= far_cut || !detail::is_depth_smooth_3x3(disp0, width, height, fx, fy)) continue;
+            int dx = 0, dy = 0;
+            disp_coord(x, y, dx, dy);
+            if (dx < 2 || dx >= disp_width - 2 || dy < 2 || dy >= disp_height - 2) continue;
+            const float d = disp0[static_cast<size_t>(dy) * disp_width + dx];
+            if (d <= far_cut || !detail::is_depth_smooth_3x3(disp0, disp_width, disp_height, dx, dy)) continue;
 
             float sxx = 0.0f, sxy = 0.0f, syy = 0.0f;
-            for (int dy = -1; dy <= 1; ++dy) {
-                const float* rm = g + static_cast<size_t>(y + dy - 1) * sw + x;
-                const float* rc = g + static_cast<size_t>(y + dy) * sw + x;
-                const float* rp = g + static_cast<size_t>(y + dy + 1) * sw + x;
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const float ix = (rm[dx + 1] + 2.0f * rc[dx + 1] + rp[dx + 1]) -
-                                     (rm[dx - 1] + 2.0f * rc[dx - 1] + rp[dx - 1]);
-                    const float iy = (rp[dx - 1] + 2.0f * rp[dx] + rp[dx + 1]) -
-                                     (rm[dx - 1] + 2.0f * rm[dx] + rm[dx + 1]);
+            for (int oy = -1; oy <= 1; ++oy) {
+                const float* rm = g + static_cast<size_t>(y + oy - 1) * sw + x;
+                const float* rc = g + static_cast<size_t>(y + oy) * sw + x;
+                const float* rp = g + static_cast<size_t>(y + oy + 1) * sw + x;
+                for (int ox = -1; ox <= 1; ++ox) {
+                    const float ix = (rm[ox + 1] + 2.0f * rc[ox + 1] + rp[ox + 1]) -
+                                     (rm[ox - 1] + 2.0f * rc[ox - 1] + rp[ox - 1]);
+                    const float iy = (rp[ox - 1] + 2.0f * rp[ox] + rp[ox + 1]) -
+                                     (rm[ox - 1] + 2.0f * rm[ox] + rm[ox + 1]);
                     sxx += ix * ix;
                     sxy += ix * iy;
                     syy += iy * iy;
@@ -900,11 +951,11 @@ inline PairFovEstimate solve_pair_fov(
         const int gx = static_cast<int>(c.x) / 10;
         const int gy = static_cast<int>(c.y) / 10;
         bool busy = false;
-        for (int dy = -1; dy <= 1 && !busy; ++dy) {
-            const int ny = gy + dy;
+        for (int oy = -1; oy <= 1 && !busy; ++oy) {
+            const int ny = gy + oy;
             if (ny < 0 || ny >= gh) continue;
-            for (int dx = -1; dx <= 1; ++dx) {
-                const int nx = gx + dx;
+            for (int ox = -1; ox <= 1; ++ox) {
+                const int nx = gx + ox;
                 if (nx >= 0 && nx < gw && occupied[static_cast<size_t>(ny) * gw + nx]) { busy = true; break; }
             }
         }
@@ -934,16 +985,18 @@ inline PairFovEstimate solve_pair_fov(
         const double v0 = static_cast<double>(c.y) * 2.0;
         const double u1 = static_cast<double>(x1) * 2.0;
         const double v1 = static_cast<double>(y1) * 2.0;
-        const int iu0 = static_cast<int>(std::lround(u0));
-        const int iv0 = static_cast<int>(std::lround(v0));
-        const int iu1 = static_cast<int>(std::lround(u1));
-        const int iv1 = static_cast<int>(std::lround(v1));
-        if (iu1 < 4 || iu1 >= width - 4 || iv1 < 4 || iv1 >= height - 4) continue;
+        const int iu0 = static_cast<int>(std::lround(half_disp ? c.x : u0));
+        const int iv0 = static_cast<int>(std::lround(half_disp ? c.y : v0));
+        const int iu1 = static_cast<int>(std::lround(half_disp ? x1 : u1));
+        const int iv1 = static_cast<int>(std::lround(half_disp ? y1 : v1));
+        const int margin = half_disp ? 2 : 4;
+        if (iu0 < margin || iu0 >= disp_width - margin || iv0 < margin || iv0 >= disp_height - margin) continue;
+        if (iu1 < margin || iu1 >= disp_width - margin || iv1 < margin || iv1 >= disp_height - margin) continue;
 
-        const float dd0 = disp0[static_cast<size_t>(iv0) * width + iu0];
-        const float dd1 = disp1[static_cast<size_t>(iv1) * width + iu1];
+        const float dd0 = disp0[static_cast<size_t>(iv0) * disp_width + iu0];
+        const float dd1 = disp1[static_cast<size_t>(iv1) * disp_width + iu1];
         if (dd0 <= far_cut || dd1 <= far_cut) continue;
-        if (!detail::is_depth_smooth_3x3(disp1, width, height, iu1, iv1)) continue;
+        if (!detail::is_depth_smooth_3x3(disp1, disp_width, disp_height, iu1, iv1)) continue;
 
         pts0.push_back({u0, v0});
         pts1.push_back({u1, v1});
@@ -951,7 +1004,28 @@ inline PairFovEstimate solve_pair_fov(
         d1_vec.push_back(static_cast<double>(dd1));
     }
 
-    return solve_fov_from_correspondences(pts0, pts1, d0_vec, d1_vec, width, height, allow_finite_far, seed);
+    return solve_fov_from_correspondences(pts0, pts1, d0_vec, d1_vec, full_width, full_height, allow_finite_far, seed);
+}
+
+// End-to-end FOV solve from a pair of full-res (RGB24/RGBA32, disparity_f32) frames.
+inline PairFovEstimate solve_pair_fov(
+    const uint8_t* rgb0,
+    const float* disp0,
+    const uint8_t* rgb1,
+    const float* disp1,
+    int width,
+    int height,
+    int rgb_bpp = 3,
+    bool allow_finite_far = true,
+    uint32_t seed = 0) {
+    if (!rgb0 || !disp0 || !rgb1 || !disp1 || width < 32 || height < 32 || (rgb_bpp != 3 && rgb_bpp != 4)) {
+        PairFovEstimate e{};
+        e.reason = "invalid_image";
+        return e;
+    }
+    const GrayPyramid p0 = build_gray_pyramid_from_rgb(rgb0, width, height, rgb_bpp);
+    const GrayPyramid p1 = build_gray_pyramid_from_rgb(rgb1, width, height, rgb_bpp);
+    return solve_pair_fov_from_pyramids(p0, disp0, p1, disp1, width, height, width, height, allow_finite_far, seed);
 }
 
 inline void smooth_segment_fov(

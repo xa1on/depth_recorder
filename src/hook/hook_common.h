@@ -384,6 +384,10 @@ inline DepthConvertParams make_depth_convert_params(uint32_t w, uint32_t h, uint
         p.source_scale_x = region->width / static_cast<float>(w);
         p.source_scale_y = region->height / static_cast<float>(h);
     }
+    if (cfg && cfg->flip_depth_y != 0) {
+        p.source_top += static_cast<float>(h) * p.source_scale_y;
+        p.source_scale_y = -p.source_scale_y;
+    }
     return p;
 }
 

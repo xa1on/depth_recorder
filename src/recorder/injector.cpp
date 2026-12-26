@@ -4,11 +4,43 @@
 #include <psapi.h>
 #include <tlhelp32.h>
 #include <unordered_map>
+#include <winternl.h>
 #include <cwchar>
 
 namespace dr {
 
 namespace {
+
+// Lightweight check for browser GPU child processes (Chromium/Electron --type=gpu-process, Firefox gpu)
+// so users can spot the exact browser GPU PID in the Attach dropdown without using Chrome Task Manager.
+bool is_browser_gpu_process(DWORD pid) {
+    using PFN_NtQueryInformationProcess = NTSTATUS(NTAPI*)(HANDLE, PROCESSINFOCLASS, PVOID, ULONG, PULONG);
+    static const auto fn = reinterpret_cast<PFN_NtQueryInformationProcess>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationProcess"));
+    if (!fn) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+    if (!proc) return false;
+    bool found = false;
+    PROCESS_BASIC_INFORMATION pbi{};
+    if (NT_SUCCESS(fn(proc, ProcessBasicInformation, &pbi, sizeof(pbi), nullptr)) && pbi.PebBaseAddress) {
+        PEB peb{};
+        RTL_USER_PROCESS_PARAMETERS params{};
+        if (ReadProcessMemory(proc, pbi.PebBaseAddress, &peb, sizeof(peb), nullptr) && peb.ProcessParameters &&
+            ReadProcessMemory(proc, peb.ProcessParameters, &params, sizeof(params), nullptr) &&
+            params.CommandLine.Buffer && params.CommandLine.Length > 0) {
+            const size_t chars = std::min<size_t>(params.CommandLine.Length / sizeof(wchar_t), 1024);
+            std::wstring cmd(chars, L'\0');
+            if (ReadProcessMemory(proc, params.CommandLine.Buffer, cmd.data(), chars * sizeof(wchar_t), nullptr)) {
+                if (cmd.find(L"--type=gpu-process") != std::wstring::npos ||
+                    (cmd.find(L"-contentproc") != std::wstring::npos && cmd.find(L" gpu") != std::wstring::npos)) {
+                    found = true;
+                }
+            }
+        }
+    }
+    CloseHandle(proc);
+    return found;
+}
 
 std::wstring format_win32_error(const wchar_t* step, DWORD err) {
     wchar_t* msg = nullptr;
@@ -106,6 +138,8 @@ std::vector<ProcessEntry> list_processes() {
                 auto it = pid_titles.find(pe.th32ProcessID);
                 if (it != pid_titles.end() && !it->second.empty()) {
                     label += L" - " + it->second;
+                } else if (is_browser_gpu_process(pe.th32ProcessID)) {
+                    label += L" - [GPU Process]";
                 }
                 list.push_back({pe.th32ProcessID, label});
             }

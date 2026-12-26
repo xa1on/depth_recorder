@@ -51,10 +51,10 @@ enum class OverlayCorner : uint32_t {
     BottomRight = 3,
 };
 
-inline constexpr uint32_t kConfigVersion = 6;
-inline constexpr wchar_t kConfigMappingName[] = L"Local\\DepthRecorderConfigV6";
-inline constexpr wchar_t kRingMappingName[]   = L"Local\\DepthRecorderRingV6";
-inline constexpr wchar_t kFrameEventName[]    = L"Local\\DepthRecorderFrameEventV6";
+inline constexpr uint32_t kConfigVersion = 7;
+inline constexpr wchar_t kConfigMappingName[] = L"Local\\DepthRecorderConfigV7";
+inline constexpr wchar_t kRingMappingName[]   = L"Local\\DepthRecorderRingV7";
+inline constexpr wchar_t kFrameEventName[]    = L"Local\\DepthRecorderFrameEventV7";
 inline constexpr uint32_t kMaxSwapchains      = 8;
 inline constexpr uint32_t kLogRingSize        = 32;
 
@@ -87,6 +87,7 @@ struct SharedConfig {
     // Linearization (used for Gray8 / ColorPhase)
     volatile LONG linearize = 1;
     volatile LONG reversed_z = 1;
+    volatile LONG flip_depth_y = 0;
     volatile LONG z_near_bits = 0x3DCCCCCD; // 0.1f
     volatile LONG z_far_bits = 0x43FA0000;  // 500.0f
     volatile LONG observed_clear_depth_bits = 0x7FC00000; // quiet NaN when unobserved

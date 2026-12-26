@@ -375,7 +375,7 @@ bool create_root_sigs_and_psos(DXGI_FORMAT bb_fmt) {
 
 bool ensure_pipeline(IDXGISwapChain* swap) {
     DXGI_SWAP_CHAIN_DESC scd{};
-    if (FAILED(swap->GetDesc(&scd))) return false;
+    if (!get_swapchain_desc(swap, scd)) return false;
     const uint32_t w = scd.BufferDesc.Width;
     const uint32_t h = scd.BufferDesc.Height;
     if (w == 0 || h == 0) return false;
@@ -1217,7 +1217,7 @@ void dx12_on_present(IDXGISwapChain* swap) {
     SharedConfig* cfg = g_config_view.get();
     const LONG generation = cfg ? cfg->capture_generation : -1;
     DXGI_SWAP_CHAIN_DESC scd{};
-    const bool desc_ok = SUCCEEDED(swap->GetDesc(&scd));
+    const bool desc_ok = get_swapchain_desc(swap, scd);
     if (cfg && (!desc_ok ||
         !register_and_is_selected_swapchain(cfg, reinterpret_cast<uint64_t>(swap),
                                             scd.BufferDesc.Width, scd.BufferDesc.Height, scd.OutputWindow))) {

@@ -64,10 +64,13 @@ enum ControlId : int {
     IDC_PRG_AUTOPACK = 147,
     IDC_LBL_PACK_STATUS = 148,
     IDC_CHK_AUTODELETE_RAW = 149,
+    IDC_CHK_FLIP_Y = 150,
+    IDC_CHK_AUTO_ALL_PASSES = 151,
 };
 
 constexpr int kHotkeyRecordId = 1;
 constexpr UINT_PTR kTimerId = 1;
+constexpr UINT_PTR kScanTimerId = 2;
 
 struct TargetWindow {
     SwapchainTarget target;
@@ -98,6 +101,20 @@ struct UiContext {
     uint64_t log_version = 0;
     int last_pack_pct = -1;
     std::wstring last_pack_status;
+
+    struct AutoConfigScan {
+        bool active = false;
+        bool multi_pass = false;
+        bool forced_raw_linearize = false;
+        bool prev_linearize = true;
+        LONG total_steps = 1;
+        LONG step = 0;
+        LONG wait_gen = -1;
+        uint64_t wait_prev_seq = 0;
+        ULONGLONG step_started_ms = 0;
+        LONG best_depth_index = 0;
+        AutoDepthSearchResult best{};
+    } scan;
 };
 
 void populate_processes(UiContext* ctx) {
@@ -230,35 +247,255 @@ void set_z_controls(HWND hwnd, float zn, float zf) {
 
 void sync_ui_to_config(UiContext* ctx);
 
-void run_auto_config(UiContext* ctx, bool use_preview = true) {
-    auto* cfg = ctx->app->config_view.get();
-    if (!cfg) return;
+void clear_preview_locked(RecorderAppState& app) {
+    app.preview_bgra.clear();
+    app.preview_raw_depth.clear();
+    app.preview_raw_w = 0;
+    app.preview_raw_h = 0;
+    app.preview_raw_is_linearized = false;
+}
 
-    std::vector<uint8_t> lumas;
-    if (use_preview) {
-        std::lock_guard lock(ctx->app->preview_mutex);
-        if (!ctx->app->preview_bgra.empty()) {
-            const size_t n = ctx->app->preview_bgra.size() / 4;
-            const size_t step = std::max<size_t>(1, n / 2048);
-            lumas.reserve(n / step + 1);
-            for (size_t i = 0; i < n; i += step) {
-                lumas.push_back(ctx->app->preview_bgra[i * 4 + 2]);
-            }
-        }
-    }
-
-    const bool effective_linearize =
-        (cfg->linearize != 0) && (static_cast<DepthMode>(cfg->depth_mode) != DepthMode::Rgb24Lossless);
-    const auto next = compute_auto_depth_config(
-        cfg->active_backend, effective_linearize, cfg->reversed_z != 0,
-        read_z_near(cfg), read_z_far(cfg), lumas);
+void apply_auto_config_result(UiContext* ctx, const AutoDepthConfig& next) {
     CheckDlgButton(ctx->hwnd, IDC_CHK_LINEAR, next.linearize ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(ctx->hwnd, IDC_CHK_REVZ, next.reversed_z ? BST_CHECKED : BST_UNCHECKED);
     set_z_controls(ctx->hwnd, next.z_near, next.z_far);
     sync_ui_to_config(ctx);
-    ctx->app->log.write("UI", "Auto-config (backend=%ld preview=%d): linearize=%d rev_z=%d near=%.3f far=%.1f",
-                        cfg->active_backend, use_preview ? 1 : 0, next.linearize ? 1 : 0,
-                        next.reversed_z ? 1 : 0, next.z_near, next.z_far);
+}
+
+void cancel_auto_config_scan(UiContext* ctx, bool log_cancel = false) {
+    if (!ctx || !ctx->scan.active) return;
+    KillTimer(ctx->hwnd, kScanTimerId);
+    auto* cfg = ctx->app ? ctx->app->config_view.get() : nullptr;
+    if (ctx->scan.forced_raw_linearize && cfg) {
+        CheckDlgButton(ctx->hwnd, IDC_CHK_LINEAR, ctx->scan.prev_linearize ? BST_CHECKED : BST_UNCHECKED);
+        InterlockedExchange(&cfg->linearize, ctx->scan.prev_linearize ? 1 : 0);
+        InterlockedIncrement(&cfg->capture_generation);
+    }
+    ctx->scan = {};
+    SetWindowTextW(GetDlgItem(ctx->hwnd, IDC_BTN_AUTOCONFIG), L"Auto Config");
+    if (log_cancel && ctx->app) ctx->app->log.write("UI", "Auto-config scan cancelled");
+}
+
+bool evaluate_current_preview(UiContext* ctx, AutoDepthSearchResult& out_res) {
+    std::vector<float> raw;
+    uint32_t rw = 0, rh = 0;
+    bool is_lin = false;
+    float clear_d = std::numeric_limits<float>::quiet_NaN();
+    {
+        std::lock_guard lock(ctx->app->preview_mutex);
+        if (ctx->app->preview_raw_depth.empty() || ctx->app->preview_raw_w == 0 || ctx->app->preview_raw_h == 0) {
+            return false;
+        }
+        raw = ctx->app->preview_raw_depth;
+        rw = ctx->app->preview_raw_w;
+        rh = ctx->app->preview_raw_h;
+        is_lin = ctx->app->preview_raw_is_linearized;
+        if (ctx->app->preview_has_clear_depth) clear_d = ctx->app->preview_clear_depth;
+    }
+    if (is_lin) return false;
+    if (!std::isfinite(clear_d)) clear_d = read_observed_clear_depth(ctx->app->config_view.get());
+    out_res = search_best_depth_config(raw.data(), rw, rh, clear_d);
+    return true;
+}
+
+void finish_auto_config_scan(UiContext* ctx) {
+    auto* cfg = ctx->app->config_view.get();
+    const auto best = ctx->scan.best;
+    const LONG best_idx = ctx->scan.best_depth_index;
+    const bool multi = ctx->scan.multi_pass;
+    const LONG total = ctx->scan.total_steps;
+    const bool forced_raw = ctx->scan.forced_raw_linearize;
+    const bool prev_lin = ctx->scan.prev_linearize;
+
+    KillTimer(ctx->hwnd, kScanTimerId);
+    ctx->scan = {};
+    SetWindowTextW(GetDlgItem(ctx->hwnd, IDC_BTN_AUTOCONFIG), L"Auto Config");
+
+    if (!cfg) return;
+    bool cycled = false;
+    if (multi && best.score > 0.0f) {
+        const LONG cnt = std::max<LONG>(1L, static_cast<LONG>(cfg->candidate_depth_count));
+        const LONG cur_idx = static_cast<LONG>(cfg->selected_depth_index) % cnt;
+        const LONG target_idx = best_idx % cnt;
+        const LONG delta = (target_idx - cur_idx + cnt) % cnt;
+        if (delta > 0) {
+            InterlockedExchangeAdd(&cfg->cycle_depth_seq, delta);
+            cycled = true;
+        }
+    }
+
+    if (best.score > 0.0f) {
+        apply_auto_config_result(ctx, best);
+        if (cycled) {
+            InterlockedIncrement(&cfg->capture_generation);
+            std::lock_guard lock(ctx->app->preview_mutex);
+            clear_preview_locked(*ctx->app);
+        }
+        save_settings_ini(*ctx->app, cfg);
+        const std::string pass_tag = multi
+            ? (" (pass " + std::to_string(best_idx + 1) + "/" + std::to_string(total) + ")")
+            : "";
+        ctx->app->log.write("UI", "Auto-config winner%s: score=%.2f lin=%d rev=%d near=%.3f far=%.1f (spread=%.0f%% active=%.0f%%)",
+                            pass_tag.c_str(), best.score, best.linearize ? 1 : 0, best.reversed_z ? 1 : 0,
+                            best.z_near, best.z_far, best.spread * 100.0f, best.active_frac * 100.0f);
+    } else {
+        if (forced_raw) {
+            CheckDlgButton(ctx->hwnd, IDC_CHK_LINEAR, prev_lin ? BST_CHECKED : BST_UNCHECKED);
+            sync_ui_to_config(ctx);
+        }
+        ctx->app->log.write("UI", "Auto-config found no valid 3D depth spread across %ld pass(es)", total);
+    }
+}
+
+void tick_auto_config_scan(UiContext* ctx) {
+    if (!ctx || !ctx->scan.active) return;
+    auto* cfg = ctx->app->config_view.get();
+    if (!cfg || !ctx->app->show_preview.load() || cfg->depth_enabled == 0) {
+        cancel_auto_config_scan(ctx, true);
+        return;
+    }
+
+    uint64_t seq = 0;
+    LONG pgen = -1;
+    bool is_lin = true;
+    bool has_raw = false;
+    {
+        std::lock_guard lock(ctx->app->preview_mutex);
+        seq = ctx->app->preview_seq;
+        pgen = ctx->app->preview_generation;
+        is_lin = ctx->app->preview_raw_is_linearized;
+        has_raw = !ctx->app->preview_raw_depth.empty();
+    }
+
+    const ULONGLONG now_ms = GetTickCount64();
+    const bool ready = has_raw && !is_lin && seq != ctx->scan.wait_prev_seq && pgen == ctx->scan.wait_gen;
+    const bool timed_out = (now_ms - ctx->scan.step_started_ms) >= 650;
+    if (!ready && !timed_out) return;
+
+    const LONG cnt = std::max<LONG>(1L, static_cast<LONG>(cfg->candidate_depth_count));
+    const LONG cur_idx = static_cast<LONG>(cfg->selected_depth_index) % cnt;
+    if (ready) {
+        AutoDepthSearchResult res{};
+        if (evaluate_current_preview(ctx, res)) {
+            if (ctx->scan.multi_pass) {
+                ctx->app->log.write("UI", "Auto-config pass [%ld/%ld]: score=%.2f lin=%d rev=%d near=%.3f far=%.1f (spread=%.0f%% active=%.0f%%)",
+                                    cur_idx + 1, cnt, res.score, res.linearize ? 1 : 0, res.reversed_z ? 1 : 0,
+                                    res.z_near, res.z_far, res.spread * 100.0f, res.active_frac * 100.0f);
+            }
+            if (res.score > ctx->scan.best.score) {
+                ctx->scan.best = res;
+                ctx->scan.best_depth_index = cur_idx;
+            }
+        }
+    } else if (ctx->scan.multi_pass) {
+        ctx->app->log.write("UI", "Auto-config pass [%ld/%ld]: timed out waiting for preview", cur_idx + 1, cnt);
+    }
+
+    ctx->scan.step++;
+    if (ctx->scan.step >= ctx->scan.total_steps) {
+        finish_auto_config_scan(ctx);
+        return;
+    }
+
+    InterlockedIncrement(&cfg->cycle_depth_seq);
+    const LONG next_gen = InterlockedIncrement(&cfg->capture_generation);
+    uint64_t prev_seq = 0;
+    {
+        std::lock_guard lock(ctx->app->preview_mutex);
+        prev_seq = ctx->app->preview_seq;
+        clear_preview_locked(*ctx->app);
+    }
+    ctx->scan.wait_gen = next_gen;
+    ctx->scan.wait_prev_seq = prev_seq;
+    ctx->scan.step_started_ms = now_ms;
+    wchar_t label[32]{};
+    swprintf_s(label, L"Scan %ld/%ld", ctx->scan.step + 1, ctx->scan.total_steps);
+    SetWindowTextW(GetDlgItem(ctx->hwnd, IDC_BTN_AUTOCONFIG), label);
+}
+
+void run_auto_config(UiContext* ctx, bool use_preview = true, bool allow_multi_pass = true) {
+    auto* cfg = ctx->app->config_view.get();
+    if (!cfg) return;
+
+    if (ctx->scan.active) {
+        cancel_auto_config_scan(ctx, true);
+        return;
+    }
+
+    const bool want_multi = allow_multi_pass && ctx->app->auto_config_all_passes &&
+                            cfg->candidate_depth_count > 1 && ctx->app->show_preview.load() &&
+                            cfg->depth_enabled != 0;
+
+    // Fast path: single pass with raw depth already in memory -> instant CPU permutation search (<0.5 ms).
+    if (use_preview && !want_multi) {
+        AutoDepthSearchResult res{};
+        if (evaluate_current_preview(ctx, res)) {
+            if (res.score > 0.0f) {
+                apply_auto_config_result(ctx, res);
+                save_settings_ini(*ctx->app, cfg);
+                ctx->app->log.write("UI", "Auto-config (permutation search): score=%.2f lin=%d rev=%d near=%.3f far=%.1f (spread=%.0f%% active=%.0f%%)",
+                                    res.score, res.linearize ? 1 : 0, res.reversed_z ? 1 : 0,
+                                    res.z_near, res.z_far, res.spread * 100.0f, res.active_frac * 100.0f);
+                return;
+            }
+            ctx->app->log.write("UI", "Auto-config: current depth buffer has no valid spread (score=0)");
+            return;
+        }
+    }
+
+    // Multi-pass sweep OR 1-frame raw read when Gray8/ColorPhase is currently linearized.
+    const auto mode = static_cast<DepthMode>(cfg->depth_mode);
+    const bool need_raw_mode = (mode == DepthMode::Gray8 || mode == DepthMode::ColorPhase) && (cfg->linearize != 0);
+    if (use_preview && ctx->app->show_preview.load() && cfg->depth_enabled != 0 && (want_multi || need_raw_mode)) {
+        ctx->scan = {};
+        ctx->scan.active = true;
+        ctx->scan.multi_pass = want_multi;
+        const LONG cand_cnt = std::max<LONG>(1L, static_cast<LONG>(cfg->candidate_depth_count));
+        ctx->scan.total_steps = want_multi ? std::clamp<LONG>(cand_cnt, 1L, 32L) : 1L;
+        ctx->scan.step = 0;
+        ctx->scan.best_depth_index = static_cast<LONG>(cfg->selected_depth_index) % cand_cnt;
+        ctx->scan.step_started_ms = GetTickCount64();
+
+        if (need_raw_mode) {
+            ctx->scan.forced_raw_linearize = true;
+            ctx->scan.prev_linearize = true;
+            InterlockedExchange(&cfg->linearize, 0);
+            const LONG next_gen = InterlockedIncrement(&cfg->capture_generation);
+            uint64_t prev_seq = 0;
+            {
+                std::lock_guard lock(ctx->app->preview_mutex);
+                prev_seq = ctx->app->preview_seq;
+                clear_preview_locked(*ctx->app);
+            }
+            ctx->scan.wait_gen = next_gen;
+            ctx->scan.wait_prev_seq = prev_seq;
+        } else {
+            // Raw depth is already available on the current pass; evaluate immediately on first tick.
+            std::lock_guard lock(ctx->app->preview_mutex);
+            ctx->scan.wait_gen = cfg->capture_generation;
+            ctx->scan.wait_prev_seq = ctx->app->preview_seq ? (ctx->app->preview_seq - 1) : UINT64_MAX;
+        }
+
+        wchar_t label[32]{};
+        if (want_multi) swprintf_s(label, L"Scan 1/%ld", ctx->scan.total_steps);
+        else wcscpy_s(label, L"Scanning...");
+        SetWindowTextW(GetDlgItem(ctx->hwnd, IDC_BTN_AUTOCONFIG), label);
+        SetTimer(ctx->hwnd, kScanTimerId, 50, nullptr);
+        if (want_multi) {
+            ctx->app->log.write("UI", "Auto-config scanning all %ld depth passes...", ctx->scan.total_steps);
+        }
+        tick_auto_config_scan(ctx);
+        return;
+    }
+
+    // Fallback when no live preview is enabled/available yet.
+    const auto next = compute_auto_depth_config(
+        cfg->active_backend, cfg->linearize != 0, cfg->reversed_z != 0,
+        read_z_near(cfg), read_z_far(cfg), {}, read_observed_clear_depth(cfg));
+    apply_auto_config_result(ctx, next);
+    ctx->app->log.write("UI", "Auto-config (fallback backend=%ld): linearize=%d rev_z=%d near=%.3f far=%.1f",
+                        cfg->active_backend, next.linearize ? 1 : 0, next.reversed_z ? 1 : 0,
+                        next.z_near, next.z_far);
 }
 
 void sync_ui_to_config(UiContext* ctx) {
@@ -270,6 +507,7 @@ void sync_ui_to_config(UiContext* ctx) {
     const LONG old_depth = cfg->depth_enabled;
     const LONG old_linearize = cfg->linearize;
     const LONG old_reversed_z = cfg->reversed_z;
+    const LONG old_flip_y = cfg->flip_depth_y;
     const float old_near = read_z_near(cfg), old_far = read_z_far(cfg);
 
     wchar_t dir_buf[MAX_PATH]{};
@@ -283,6 +521,7 @@ void sync_ui_to_config(UiContext* ctx) {
     const bool dev_mode = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DEV_MODE) == BST_CHECKED;
     const bool auto_pack = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTOPACK) == BST_CHECKED;
     const bool auto_del = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTODELETE_RAW) == BST_CHECKED;
+    const bool auto_all_passes = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTO_ALL_PASSES) == BST_CHECKED;
     wchar_t fpsbuf[16]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_RECFPS_COMBO), fpsbuf, 16);
     uint32_t new_fps = 0;
@@ -304,6 +543,7 @@ void sync_ui_to_config(UiContext* ctx) {
         ctx->app->dev_mode = dev_mode;
         ctx->app->auto_pack_ml = auto_pack;
         ctx->app->auto_delete_raw_clip = auto_del;
+        ctx->app->auto_config_all_passes = auto_all_passes;
         if (new_fps) ctx->app->recording_fps = new_fps;
     }
     if (new_fps) InterlockedExchange(&cfg->target_rec_fps, static_cast<LONG>(new_fps));
@@ -319,11 +559,12 @@ void sync_ui_to_config(UiContext* ctx) {
     InterlockedExchange(&cfg->depth_enabled, depth_en ? 1 : 0);
     InterlockedExchange(&cfg->linearize, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_LINEAR) == BST_CHECKED ? 1 : 0);
     InterlockedExchange(&cfg->reversed_z, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_REVZ) == BST_CHECKED ? 1 : 0);
+    InterlockedExchange(&cfg->flip_depth_y, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_FLIP_Y) == BST_CHECKED ? 1 : 0);
     InterlockedExchange(&cfg->overlay_enabled, IsDlgButtonChecked(ctx->hwnd, IDC_CHK_OVERLAY) == BST_CHECKED ? 1 : 0);
     ctx->app->show_preview.store(depth_en && prev_en);
     if (!depth_en || !prev_en) {
         std::lock_guard lock(ctx->app->preview_mutex);
-        ctx->app->preview_bgra.clear();
+        clear_preview_locked(*ctx->app);
     }
 
     const LRESULT corner_idx = SendMessageW(GetDlgItem(ctx->hwnd, IDC_CORNER_COMBO), CB_GETCURSEL, 0, 0);
@@ -349,6 +590,7 @@ void sync_ui_to_config(UiContext* ctx) {
     const bool profile_changed =
         cfg->depth_mode != old_mode || cfg->depth_enabled != old_depth ||
         cfg->linearize != old_linearize || cfg->reversed_z != old_reversed_z ||
+        cfg->flip_depth_y != old_flip_y ||
         read_z_near(cfg) != old_near || read_z_far(cfg) != old_far ||
         (new_fps && new_fps != old_fps) ||
         slider_quality != old_quality ||
@@ -356,7 +598,7 @@ void sync_ui_to_config(UiContext* ctx) {
     if (profile_changed) {
         InterlockedIncrement(&cfg->capture_generation);
         std::lock_guard lock(ctx->app->preview_mutex);
-        ctx->app->preview_bgra.clear();
+        clear_preview_locked(*ctx->app);
     }
 }
 
@@ -371,6 +613,7 @@ RecordingStatus recording_status(RecorderAppState& app) {
 }
 
 void toggle_recording(UiContext* ctx) {
+    cancel_auto_config_scan(ctx);
     if (is_active(recording_status(*ctx->app))) {
         stop_recording(*ctx->app);
     } else {
@@ -380,6 +623,7 @@ void toggle_recording(UiContext* ctx) {
 }
 
 void set_target(UiContext* ctx, LONG pid, LONG window_index = -1) {
+    cancel_auto_config_scan(ctx);
     auto* cfg = ctx->app->config_view.get();
     InterlockedExchange(&cfg->target_pid, -1);
     InterlockedIncrement(&cfg->capture_generation);
@@ -388,6 +632,7 @@ void set_target(UiContext* ctx, LONG pid, LONG window_index = -1) {
     InterlockedExchange(&cfg->candidate_depth_count, 0);
     InterlockedExchange(&cfg->swapchain_count, 0);
     InterlockedExchange(&cfg->selected_swapchain_index, window_index);
+    write_observed_clear_depth(cfg, std::numeric_limits<float>::quiet_NaN());
     ctx->manual_target = {};
     ctx->selected_target = {};
     ctx->attached_at = pid >= 0 ? GetTickCount64() : 0;
@@ -396,7 +641,7 @@ void set_target(UiContext* ctx, LONG pid, LONG window_index = -1) {
     InterlockedExchange(&cfg->target_pid, pid);
     {
         std::lock_guard lock(ctx->app->preview_mutex);
-        ctx->app->preview_bgra.clear();
+        clear_preview_locked(*ctx->app);
     }
     std::lock_guard lock(ctx->app->recording.mutex);
     ctx->app->recording.status = RecordingStatus::Idle;
@@ -416,9 +661,16 @@ void update_status(UiContext* ctx) {
         message = app.recording.message;
         has_output_folder = !app.recording.folder.empty();
     }
-    if (!is_active(status) && cfg->active_backend != 0 && cfg->active_backend != ctx->auto_configured_backend) {
-        ctx->auto_configured_backend = cfg->active_backend;
-        run_auto_config(ctx, false);
+    if (!is_active(status) && cfg->active_backend != 0 && cfg->active_backend != ctx->auto_configured_backend && !ctx->scan.active) {
+        bool has_preview_samples = false;
+        {
+            std::lock_guard lock(app.preview_mutex);
+            has_preview_samples = !app.preview_raw_depth.empty();
+        }
+        if (has_preview_samples || !app.show_preview.load() || cfg->depth_enabled == 0) {
+            ctx->auto_configured_backend = cfg->active_backend;
+            run_auto_config(ctx, has_preview_samples, false);
+        }
     }
 
     const int64_t now = qpc_now();
@@ -476,8 +728,8 @@ void update_status(UiContext* ctx) {
     GetWindowTextW(cycle_btn, cur_cycle, 64);
     if (cycle_label != cur_cycle) SetWindowTextW(cycle_btn, cycle_label.c_str());
     for (const int id : {IDC_PROC_COMBO, IDC_BTN_ATTACH, IDC_BTN_DETACH, IDC_BTN_LAUNCH, IDC_BTN_CYCLE_DEPTH,
-                         IDC_CHK_LINEAR, IDC_CHK_REVZ, IDC_EDIT_ZNEAR, IDC_EDIT_ZFAR, IDC_SLIDER_ZNEAR,
-                         IDC_SLIDER_ZFAR, IDC_BTN_AUTOCONFIG, IDC_RECFPS_COMBO, IDC_MODE_COMBO, IDC_CHK_DEPTH,
+                         IDC_CHK_LINEAR, IDC_CHK_REVZ, IDC_CHK_FLIP_Y, IDC_EDIT_ZNEAR, IDC_EDIT_ZFAR, IDC_SLIDER_ZNEAR,
+                         IDC_SLIDER_ZFAR, IDC_BTN_AUTOCONFIG, IDC_CHK_AUTO_ALL_PASSES, IDC_RECFPS_COMBO, IDC_MODE_COMBO, IDC_CHK_DEPTH,
                          IDC_EDIT_OUTDIR, IDC_BTN_BROWSE, IDC_SLIDER_QUAL, IDC_CHK_OVERLAY, IDC_CORNER_COMBO,
                          IDC_CHK_PREVIEW, IDC_HK_RECORD, IDC_BTN_APPLY_HK, IDC_CHK_DROP_DEAD, IDC_EDIT_FFMPEG,
                          IDC_CHK_VK_LAYER, IDC_CHK_DEV_MODE}) {
@@ -550,7 +802,7 @@ void refresh_windows(UiContext* ctx) {
             InterlockedExchange(&cfg->selected_swapchain_index, selected);
             InterlockedIncrement(&cfg->capture_generation);
             std::lock_guard lock(ctx->app->preview_mutex);
-            ctx->app->preview_bgra.clear();
+            clear_preview_locked(*ctx->app);
             if (selected >= 0 && current != windows.end()) {
                 ctx->app->log.write("UI", "Target window selected: [%ld] %ux%u (windows=%zu)",
                                     selected, current->width, current->height, windows.size());
@@ -654,8 +906,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             HWND c_lin = cap(L"BUTTON", L"Linearize (Gray8/Phase)", BS_AUTOCHECKBOX, 12, 82, 175, 22, IDC_CHK_LINEAR);
             HWND c_rev = cap(L"BUTTON", L"Reversed-Z", BS_AUTOCHECKBOX, 200, 82, 110, 22, IDC_CHK_REVZ);
+            HWND c_fly = cap(L"BUTTON", L"Flip Depth Y", BS_AUTOCHECKBOX, 320, 82, 115, 22, IDC_CHK_FLIP_Y);
             SendMessageW(c_lin, BM_SETCHECK, BST_CHECKED, 0);
             SendMessageW(c_rev, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(c_fly, BM_SETCHECK, (cfg && cfg->flip_depth_y) ? BST_CHECKED : BST_UNCHECKED, 0);
 
             cap(L"STATIC", L"Z-Near:", 0, 12, 116, 52, 20, 0);
             cap(L"EDIT", L"0.100", WS_BORDER | ES_AUTOHSCROLL, 66, 113, 80, 22, IDC_EDIT_ZNEAR);
@@ -669,7 +923,9 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(s_zf, TBM_SETRANGE, TRUE, MAKELONG(0, 1000));
             SendMessageW(s_zf, TBM_SETPOS, TRUE, zfar_to_slider(500.0f));
 
-            cap(L"BUTTON", L"Auto Config", 0, 424, 118, 192, 34, IDC_BTN_AUTOCONFIG);
+            cap(L"BUTTON", L"Auto Config", 0, 422, 118, 108, 34, IDC_BTN_AUTOCONFIG);
+            HWND c_allp = cap(L"BUTTON", L"All passes", BS_AUTOCHECKBOX | WS_TABSTOP, 536, 124, 80, 22, IDC_CHK_AUTO_ALL_PASSES);
+            SendMessageW(c_allp, BM_SETCHECK, ctx->app->auto_config_all_passes ? BST_CHECKED : BST_UNCHECKED, 0);
 
             cap(L"BUTTON", L"Start Recording", BS_DEFPUSHBUTTON, 12, 194, 295, 34, IDC_BTN_RECORD);
             cap(L"BUTTON", L"Cycle Depth Buffer", 0, 321, 194, 160, 34, IDC_BTN_CYCLE_DEPTH);
@@ -823,7 +1079,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         if (auto* cfg = ctx->app->config_view.get()) {
                             InterlockedIncrement(&cfg->capture_generation);
                             std::lock_guard lock(ctx->app->preview_mutex);
-                            ctx->app->preview_bgra.clear();
+                            clear_preview_locked(*ctx->app);
                         }
                         save_settings_ini(*ctx->app, ctx->app->config_view.get());
                     }
@@ -971,7 +1227,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if (id == IDC_BTN_AUTOCONFIG) {
-                run_auto_config(ctx);
+                run_auto_config(ctx, true, true);
             } else if ((id == IDC_EDIT_ZNEAR || id == IDC_EDIT_ZFAR) && code == EN_KILLFOCUS) {
                 sync_ui_to_config(ctx);
                 if (auto* cfg = ctx->app->config_view.get()) {
@@ -992,7 +1248,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if ((id == IDC_RECFPS_COMBO && code == CBN_KILLFOCUS) ||
                        ((id == IDC_MODE_COMBO || id == IDC_CORNER_COMBO) && code == CBN_SELCHANGE) ||
                        id == IDC_CHK_DEPTH || id == IDC_CHK_LINEAR ||
-                       id == IDC_CHK_REVZ || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD ||
+                       id == IDC_CHK_REVZ || id == IDC_CHK_FLIP_Y || id == IDC_CHK_AUTO_ALL_PASSES || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD ||
                        id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW) {
                 sync_ui_to_config(ctx);
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
@@ -1069,6 +1325,10 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return FALSE;
         }
         case WM_TIMER: {
+            if (wp == kScanTimerId) {
+                tick_auto_config_scan(ctx);
+                return 0;
+            }
             refresh_windows(ctx);
             update_status(ctx);
             refresh_log_box(ctx);
@@ -1078,6 +1338,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_DESTROY: {
+            cancel_auto_config_scan(ctx);
             sync_ui_to_config(ctx);
             stop_recording(*ctx->app);
             save_settings_ini(*ctx->app, ctx->app->config_view.get());
