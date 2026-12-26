@@ -489,9 +489,7 @@ void run_auto_config(UiContext* ctx, bool use_preview = true, bool allow_multi_p
     }
 
     // Fallback when no live preview is enabled/available yet.
-    const auto next = compute_auto_depth_config(
-        cfg->active_backend, cfg->linearize != 0, cfg->reversed_z != 0,
-        read_z_near(cfg), read_z_far(cfg), {}, read_observed_clear_depth(cfg));
+    const auto next = default_auto_depth_config(cfg->active_backend, read_observed_clear_depth(cfg));
     apply_auto_config_result(ctx, next);
     ctx->app->log.write("UI", "Auto-config (fallback backend=%ld): linearize=%d rev_z=%d near=%.3f far=%.1f",
                         cfg->active_backend, next.linearize ? 1 : 0, next.reversed_z ? 1 : 0,

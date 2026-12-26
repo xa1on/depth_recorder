@@ -287,49 +287,14 @@ void test_depth_selection_and_config_atomics() {
     }
     CHECK(dr::active_detour_count() == 0);
 
-    // Auto depth config: OpenGL sets standard-Z (reversed_z=false) & linearize=true,
-    // and dark/bright previews both converge immediately to ~0.5 mid-gray in 1 click.
+    // Auto depth config: no-preview defaults respect observed clear_depth, and permutation search
+    // distinguishes Forward-Z, Reversed-Z, already-linear, and ranks 3D scenes above blank/HUD/noise.
     {
-        const auto gl_init = dr::compute_auto_depth_config(2, false, true, 0.1f, 500.0f, {});
+        const auto gl_init = dr::default_auto_depth_config(2);
         CHECK(gl_init.linearize && !gl_init.reversed_z);
-
-        // Dark DX11 preview (median ~20/255 at R=5000): must brighten to ~0.5, not darken!
-        const float raw_d = 1.0f - 0.99746f; // reversed-Z hardware depth
-        const uint8_t cur_luma = dr::to_u8(dr::linearize_depth(raw_d, 0.1f, 500.0f, true));
-        CHECK(cur_luma < 30);
-        std::vector<uint8_t> dark_lumas(128, cur_luma);
-        const auto fixed_dark = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, dark_lumas);
-        const float after_dark = dr::linearize_depth(raw_d, fixed_dark.z_near, fixed_dark.z_far, fixed_dark.reversed_z);
-        CHECK(fixed_dark.linearize && fixed_dark.reversed_z);
-        CHECK(std::fabs(after_dark - 0.5f) < 0.05f);
-
-        // Bright OpenGL preview (median ~230/255 at R=300): must darken to ~0.5, not brighten!
-        const float gl_raw = 0.9996f;
-        const uint8_t gl_luma = dr::to_u8(dr::linearize_depth(gl_raw, 0.5f, 150.0f, false));
-        CHECK(gl_luma > 210);
-        std::vector<uint8_t> bright_lumas(128, gl_luma);
-        const auto fixed_bright = dr::compute_auto_depth_config(2, true, false, 0.5f, 150.0f, bright_lumas);
-        const float after_bright = dr::linearize_depth(gl_raw, fixed_bright.z_near, fixed_bright.z_far, fixed_bright.reversed_z);
-        CHECK(fixed_bright.linearize && !fixed_bright.reversed_z);
-        CHECK(std::fabs(after_bright - 0.5f) < 0.05f);
-
-        // Clipped all-black preview must decrease ratio R (brighten), never increase R!
-        std::vector<uint8_t> all_black(128, 0);
-        const auto unclipped = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, all_black);
-        CHECK((unclipped.z_far / unclipped.z_near) < (500.0f / 0.1f));
-
-        // Raw preview (e.g. Rgb24Lossless where cur_linearize=false): DX11 reversed-Z raw depth ~0.005
-        const uint8_t raw_luma = dr::to_u8(0.008f); // ~2/255
-        std::vector<uint8_t> raw_lumas(128, raw_luma);
-        const auto fixed_raw = dr::compute_auto_depth_config(1, false, true, 0.1f, 500.0f, raw_lumas);
-        const float after_raw = dr::linearize_depth(static_cast<float>(raw_luma) / 255.0f,
-                                                    fixed_raw.z_near, fixed_raw.z_far, fixed_raw.reversed_z);
-        CHECK(fixed_raw.linearize && fixed_raw.reversed_z);
-        CHECK(std::fabs(after_raw - 0.5f) < 0.05f);
-        // Observed clear_depth overrides API heuristic (e.g. DX11 ANGLE WebGL Forward-Z clear=1.0, OpenGL Rev-Z clear=0.0).
-        const auto dx11_fwd = dr::compute_auto_depth_config(1, true, true, 0.1f, 500.0f, {}, 1.0f);
+        const auto dx11_fwd = dr::default_auto_depth_config(1, 1.0f);
         CHECK(!dx11_fwd.reversed_z);
-        const auto gl_rev = dr::compute_auto_depth_config(2, true, false, 0.5f, 150.0f, {}, 0.0f);
+        const auto gl_rev = dr::default_auto_depth_config(2, 0.0f);
         CHECK(gl_rev.reversed_z);
 
         // Permutation search (backend-agnostic) must distinguish Forward-Z, Reversed-Z, already-linear,
@@ -569,11 +534,13 @@ void test_preview_extent() {
                               std::numeric_limits<float>::quiet_NaN(),
                               std::numeric_limits<float>::infinity(),
                               -std::numeric_limits<float>::infinity()};
-        const std::vector<uint8_t> lumas(64, 128);
+        const std::vector<float> bad_grid(64, std::numeric_limits<float>::quiet_NaN());
         for (float zn : edge) {
+            const auto d = dr::default_auto_depth_config(1, zn);
+            CHECK(std::isfinite(d.z_near) && std::isfinite(d.z_far) && d.z_near > 0.0f && d.z_far > d.z_near);
+            const auto s = dr::search_best_depth_config(bad_grid.data(), 8, 8, zn);
+            CHECK(std::isfinite(s.score) && std::isfinite(s.z_near) && std::isfinite(s.z_far));
             for (float zf : edge) {
-                const auto c = dr::compute_auto_depth_config(1, true, true, zn, zf, lumas);
-                CHECK(std::isfinite(c.z_near) && std::isfinite(c.z_far) && c.z_near > 0.0f && c.z_far > c.z_near);
                 const float l = dr::linearize_depth(0.5f, zn, zf, true);
                 CHECK(std::isfinite(l) && l >= 0.0f && l <= 1.0f);
             }
