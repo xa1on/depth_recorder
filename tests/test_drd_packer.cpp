@@ -89,6 +89,11 @@ void test_log16_and_forward_z() {
         CHECK(reconcile_clear_depth(0.0f, fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && ov);
         CHECK(reconcile_clear_depth(1.0f, fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && !ov);
         CHECK(reconcile_clear_depth(std::numeric_limits<float>::quiet_NaN(), fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && !ov);
+
+        // Flat 2D menu/pause quad (zero spread) must never override a hook-reported clear or infer from NaN.
+        std::vector<float> flat_quad(4096, 0.99f);
+        CHECK(reconcile_clear_depth(0.0f, flat_quad.data(), flat_quad.size(), &ov) == 0.0f && !ov);
+        CHECK(std::isnan(reconcile_clear_depth(std::numeric_limits<float>::quiet_NaN(), flat_quad.data(), flat_quad.size(), &ov)) && !ov);
     }
     std::printf("[PASS] C++20 log16 Forward-Z/Reversed-Z round-trip (max_rel_err=%.6f)\n", max_rel);
 }

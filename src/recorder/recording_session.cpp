@@ -226,8 +226,10 @@ void write_recording(RecorderAppState& app, FrameInbox& inbox, const RecordingRe
             static_cast<size_t>(format.width) * format.height,
             &overridden);
         if (overridden) {
-            app.log.write("WARN", "Reported clear_depth=%.4g contradicted frame 0 depth distribution — using %.4g",
-                          format.clear_depth_value, resolved_clear);
+            app.log.write("WARN", "Reported clear_depth=%.4g contradicted frame 0 depth distribution — falling back to lossless f32 DRD",
+                          format.clear_depth_value);
+            // Fall back to lossless float32 DRD instead of irreversibly committing log16 orientation on frame 0.
+            resolved_clear = std::numeric_limits<float>::quiet_NaN();
         }
     }
     settings.initial_clear_depth = resolved_clear;
@@ -696,8 +698,15 @@ void cancel_autopack(RecorderAppState& app) {
         std::lock_guard lock(app.autopack.mutex);
         const bool had_work = app.autopack.packing || !app.autopack.queue.empty();
         if (!had_work) return;
-        app.autopack.cancel_requested = true;
         app.autopack.queue.clear();
+        if (!app.autopack.packing) {
+            // Queue-only cancel: nothing running to wake or reap; do not alter resume_event while recording.
+            app.autopack.cancel_requested = false;
+            app.autopack.progress_pct = 0;
+            app.autopack.status_text = L"Cancelled queued auto-pack";
+            return;
+        }
+        app.autopack.cancel_requested = true;
         app.autopack.status_text = L"Cancelling auto-pack\u2026";
         if (app.autopack.resume_event) SetEvent(app.autopack.resume_event);
         if (app.autopack.active_job) TerminateJobObject(app.autopack.active_job, 1);
@@ -767,6 +776,28 @@ void autopack_loop(RecorderAppState& app) {
         if (shards_dir.empty()) shards_dir = (std::filesystem::path(exe_path).parent_path() / L"shards").wstring();
         std::filesystem::create_directories(std::filesystem::path(shards_dir), ec);
 
+        bool cancel_before_launch = false;
+        bool stop_before_launch = false;
+        {
+            std::lock_guard lock(app.autopack.mutex);
+            stop_before_launch = app.autopack.stop;
+            cancel_before_launch = stop_before_launch || app.autopack.cancel_requested;
+            if (cancel_before_launch) {
+                app.autopack.packing = false;
+                app.autopack.cancel_requested = false;
+                app.autopack.progress_pct = 0;
+                if (!stop_before_launch) app.autopack.status_text = L"Cancelled " + clip_name + L" (raw kept)";
+                if (app.autopack.paused_for_recording && app.autopack.resume_event) {
+                    ResetEvent(app.autopack.resume_event);
+                }
+            }
+        }
+        if (cancel_before_launch) {
+            if (stop_before_launch) break;
+            app.log.write_w("PACK", L"Auto-pack cancelled by user before launch for " + clip_name + L" (raw clip kept)");
+            continue;
+        }
+
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
         HANDLE read_h = nullptr, write_h = nullptr;
         if (!CreatePipe(&read_h, &write_h, &sa, 64 * 1024)) {
@@ -809,10 +840,16 @@ void autopack_loop(RecorderAppState& app) {
             ResumeThread(pi.hThread);
         }
         CloseHandle(pi.hThread);
+        bool cancel_immediately = false;
         {
             std::lock_guard lock(app.autopack.mutex);
             app.autopack.active_process = pi.hProcess;
             app.autopack.active_job = job;
+            cancel_immediately = app.autopack.stop || app.autopack.cancel_requested;
+        }
+        if (cancel_immediately) {
+            if (job) TerminateJobObject(job, 1);
+            else TerminateProcess(pi.hProcess, 1);
         }
         app.log.write_w("PACK", L"Auto-packing " + clip_name + L" -> " + shards_dir);
 
@@ -864,16 +901,28 @@ void autopack_loop(RecorderAppState& app) {
             stopping = app.autopack.stop;
             user_cancelled = app.autopack.cancel_requested;
             app.autopack.cancel_requested = false;
+            if (!stopping && app.autopack.paused_for_recording && app.autopack.resume_event) {
+                ResetEvent(app.autopack.resume_event);
+            }
         }
         CloseHandle(pi.hProcess);
         if (job) CloseHandle(job);
         if (stopping || user_cancelled) {
-            // Remove any partial .tar.tmp shards left behind by the cancelled packer run.
+            // Remove only partial shard_*.tar.tmp files left behind by the cancelled packer run (never throws).
             std::error_code sweep_ec;
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(std::filesystem::path(shards_dir), sweep_ec)) {
-                if (entry.is_regular_file(sweep_ec) && entry.path().extension() == L".tmp") {
-                    std::filesystem::remove(entry.path(), sweep_ec);
+            std::filesystem::recursive_directory_iterator it(
+                std::filesystem::path(shards_dir),
+                std::filesystem::directory_options::skip_permission_denied, sweep_ec);
+            const std::filesystem::recursive_directory_iterator end;
+            while (!sweep_ec && it != end) {
+                std::error_code entry_ec;
+                const auto p = it->path();
+                const std::wstring name = p.filename().wstring();
+                if (it->is_regular_file(entry_ec) && !entry_ec &&
+                    name.starts_with(L"shard_") && name.ends_with(L".tar.tmp")) {
+                    std::filesystem::remove(p, entry_ec);
                 }
+                it.increment(sweep_ec);
             }
             if (stopping) break;
             app.log.write_w("PACK", L"Auto-pack cancelled by user for " + clip_name + L" (raw clip kept)");

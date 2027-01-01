@@ -213,27 +213,6 @@ struct Dx11State {
     std::unordered_map<ID3D11Texture2D*, ComPtr<ID3D11RenderTargetView>> backbuf_rtvs;
     OverlayBitmapCache overlay_cache;
 
-    // Lightweight per-stage QPC telemetry (logged every 2s while recording / 4s idle)
-    struct PerfCounters {
-        int64_t window_start_qpc = 0;
-        int64_t prev_present_end_qpc = 0;
-        int64_t frame_ticks = 0;
-        int64_t max_frame_ticks = 0;
-        int64_t opres_ticks = 0;
-        int64_t flush_map_ticks = 0;
-        int64_t flush_copy_ticks = 0;
-        int64_t cap_ticks = 0;
-        int64_t ovl_ticks = 0;
-        int64_t dcs_ticks = 0;
-        int64_t plock_ticks = 0;
-        int64_t clear_ticks = 0;
-        uint32_t frames = 0;
-        uint32_t caps = 0;
-        uint32_t flushes = 0;
-        uint32_t map_retries = 0;
-        bool was_recording = false;
-    } perf;
-
     DepthHeuristic heuristic;
 };
 
@@ -546,29 +525,19 @@ void flush_pending_slot(SharedConfig* cfg, LONG generation) {
     const bool unpack_hdr = (g_dx11.bb_format == DXGI_FORMAT_R10G10B10A2_UNORM);
 
     // Map BOTH staging textures before copying either so a busy depth slot never wastes an 8.3 MB color copy.
-    const int64_t t_map0 = qpc_now();
     StagingMap m_color, m_depth;
-    if (!m_color.try_map(color) || !m_depth.try_map(depth)) {
-        g_dx11.perf.flush_map_ticks += qpc_now() - t_map0;
-        g_dx11.perf.map_retries++;
-        return;
-    }
-    const int64_t t_copy0 = qpc_now();
-    g_dx11.perf.flush_map_ticks += t_copy0 - t_map0;
+    if (!m_color.try_map(color) || !m_depth.try_map(depth)) return;
 
-    if (g_dx11.slots.try_publish_slot(
-            slot, g_ipc_ring, cfg, g_dx11.frame_idx, g_dx11.qpc_freq, w, h,
-            [&](uint8_t* dst) {
-                m_color.copy_to(dst, w, h, 4, unpack_hdr);
-                return true;
-            },
-            [&](uint8_t* dst) {
-                m_depth.copy_to(dst, w, h, depth_bpp);
-                return true;
-            })) {
-        g_dx11.perf.flush_copy_ticks += qpc_now() - t_copy0;
-        g_dx11.perf.flushes++;
-    }
+    g_dx11.slots.try_publish_slot(
+        slot, g_ipc_ring, cfg, g_dx11.frame_idx, g_dx11.qpc_freq, w, h,
+        [&](uint8_t* dst) {
+            m_color.copy_to(dst, w, h, 4, unpack_hdr);
+            return true;
+        },
+        [&](uint8_t* dst) {
+            m_depth.copy_to(dst, w, h, depth_bpp);
+            return true;
+        });
 }
 
 
@@ -825,9 +794,7 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
             return;
         }
     }
-    const int64_t t_plock0 = qpc_now();
     std::lock_guard lock(g_mutex);
-    const int64_t t_plock_dt = qpc_now() - t_plock0;
     ensure_ipc_connected(g_config_view, g_ipc_ring);
     SharedConfig* cfg = g_config_view.get();
     const LONG generation = cfg ? cfg->capture_generation : -1;
@@ -842,7 +809,6 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
         g_dx11.owner = swap;
         g_dx11.window = scd.OutputWindow;
     }
-    if (selected && g_dx11.owner == swap) g_dx11.perf.plock_ticks += t_plock_dt;
     const bool capture_or_overlay = selected && cfg &&
         (cfg->recording || cfg->preview_enabled || cfg->overlay_enabled);
     if (capture_or_overlay && ensure_pipeline(swap, scd)) {
@@ -867,30 +833,18 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
         // so the red recording FPS indicator is safe to display without contaminating RGB.
         const bool draw_overlay = (cfg && cfg->overlay_enabled != 0);
         if (decision.capture_now() || draw_overlay) {
-            const int64_t t_dcs0 = qpc_now();
-            int64_t t_body_ticks = 0;
-            {
-                ScopedContextState state(g_dx11.ctx1.Get());
-                const int64_t t_body0 = qpc_now();
-                if (state) {
-                    if (decision.capture_now()) {
-                        capture_frame(swap, cfg, slot, now_qpc, decision.is_preview, generation);
-                        g_dx11.perf.caps++;
-                    }
-                    const int64_t t_ovl0 = qpc_now();
-                    if (decision.capture_now()) g_dx11.perf.cap_ticks += t_ovl0 - t_body0;
-                    if (draw_overlay) {
-                        const double rec_fps = static_cast<double>(cfg->actual_rec_fps_x10) / 10.0;
-                        draw_fps_overlay(swap, fps, rec_fps, cfg->recording != 0,
-                                         static_cast<OverlayCorner>(cfg->overlay_corner), now_qpc,
-                                         static_cast<RecordingActivity>(cfg->recording_activity));
-                        g_dx11.perf.ovl_ticks += qpc_now() - t_ovl0;
-                    }
+            ScopedContextState state(g_dx11.ctx1.Get());
+            if (state) {
+                if (decision.capture_now()) {
+                    capture_frame(swap, cfg, slot, now_qpc, decision.is_preview, generation);
                 }
-                t_body_ticks = qpc_now() - t_body0;
+                if (draw_overlay) {
+                    const double rec_fps = static_cast<double>(cfg->actual_rec_fps_x10) / 10.0;
+                    draw_fps_overlay(swap, fps, rec_fps, cfg->recording != 0,
+                                     static_cast<OverlayCorner>(cfg->overlay_corner), now_qpc,
+                                     static_cast<RecordingActivity>(cfg->recording_activity));
+                }
             }
-            const int64_t t_dcs_total = qpc_now() - t_dcs0;
-            if (t_dcs_total > t_body_ticks) g_dx11.perf.dcs_ticks += (t_dcs_total - t_body_ticks);
         }
 
         g_dx11.frame_idx++;
@@ -908,72 +862,16 @@ void on_present_common(IDXGISwapChain* swap, UINT flags) {
     }
 }
 
-void record_present_perf(IDXGISwapChain* swap, int64_t t_opres_start, int64_t t_opres_end) {
-    if (unload_requested().load(std::memory_order_acquire)) return;
-    std::lock_guard lock(g_mutex);
-    if (g_dx11.owner != swap || g_dx11.qpc_freq <= 0) return;
-    SharedConfig* cfg = g_config_view.get();
-    if (!cfg) return;
-    const bool rec = (cfg->recording != 0);
-    auto& p = g_dx11.perf;
-    if (p.window_start_qpc == 0 || p.was_recording != rec) {
-        p = {};
-        p.window_start_qpc = t_opres_end;
-        p.prev_present_end_qpc = t_opres_end;
-        p.was_recording = rec;
-        return;
-    }
-    const int64_t dt = t_opres_end - p.prev_present_end_qpc;
-    p.prev_present_end_qpc = t_opres_end;
-    p.frame_ticks += dt;
-    if (dt > p.max_frame_ticks) p.max_frame_ticks = dt;
-    p.opres_ticks += (t_opres_end - t_opres_start);
-    p.frames++;
-
-    const int64_t interval = rec ? (g_dx11.qpc_freq * 2) : (g_dx11.qpc_freq * 4);
-    const int64_t elapsed = t_opres_end - p.window_start_qpc;
-    if (elapsed >= interval && p.frames > 0) {
-        const double to_ms = 1000.0 / static_cast<double>(g_dx11.qpc_freq);
-        const double inv_f = 1.0 / static_cast<double>(p.frames);
-        const double fps = static_cast<double>(p.frames) * static_cast<double>(g_dx11.qpc_freq) / static_cast<double>(elapsed);
-        const double avg_dt = p.frame_ticks * to_ms * inv_f;
-        const double max_dt = p.max_frame_ticks * to_ms;
-        const double opres = p.opres_ticks * to_ms * inv_f;
-        const double map_ms = p.flush_map_ticks * to_ms * inv_f;
-        const double cp_ms = p.flush_copy_ticks * to_ms * inv_f;
-        const double cap_ms = p.cap_ticks * to_ms * inv_f;
-        const double ovl_ms = p.ovl_ticks * to_ms * inv_f;
-        const double dcs_ms = p.dcs_ticks * to_ms * inv_f;
-        const double plk_ms = p.plock_ticks * to_ms * inv_f;
-        const double clr_ms = p.clear_ticks * to_ms * inv_f;
-        const double game_ms = std::max(0.0, avg_dt - opres - map_ms - cp_ms - cap_ms - ovl_ms - dcs_ms - plk_ms - clr_ms);
-        log_push(cfg, "DX11",
-                 "Perf(%s): %.1ffps max=%.1fms | oPres=%.2f game=%.2f | map=%.2f(r=%u) cp=%.2f cap=%.2f ovl=%.2f clr=%.2f (c=%u f=%u)",
-                 rec ? "rec" : "idle", fps, max_dt, opres, game_ms,
-                 map_ms, p.map_retries, cp_ms, cap_ms, ovl_ms, clr_ms, p.caps, p.flushes);
-        p = {};
-        p.window_start_qpc = t_opres_end;
-        p.prev_present_end_qpc = t_opres_end;
-        p.was_recording = rec;
-    }
-}
-
 HRESULT STDMETHODCALLTYPE hkPresent(IDXGISwapChain* swap, UINT sync, UINT flags) {
     DetourScope detour;
     on_present_common(swap, flags);
-    const int64_t t0 = qpc_now();
-    const HRESULT hr = oPresent(swap, sync, flags);
-    if (!(flags & DXGI_PRESENT_TEST)) record_present_perf(swap, t0, qpc_now());
-    return hr;
+    return oPresent(swap, sync, flags);
 }
 
 HRESULT STDMETHODCALLTYPE hkPresent1(IDXGISwapChain1* swap, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS* params) {
     DetourScope detour;
     on_present_common(swap, flags);
-    const int64_t t0 = qpc_now();
-    const HRESULT hr = oPresent1(swap, sync, flags, params);
-    if (!(flags & DXGI_PRESENT_TEST)) record_present_perf(swap, t0, qpc_now());
-    return hr;
+    return oPresent1(swap, sync, flags, params);
 }
 
 HRESULT STDMETHODCALLTYPE hkResizeBuffers(IDXGISwapChain* swap, UINT count, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags) {
@@ -1305,9 +1203,7 @@ void STDMETHODCALLTYPE hkClearDSV(ID3D11DeviceContext* ctx, ID3D11DepthStencilVi
                     g_dx11.device->CreateTexture2D(&std_desc, nullptr, g_dx11.clear_snap_tex.GetAddressOf());
                 }
                 if (g_dx11.clear_snap_tex) {
-                    const int64_t tc0 = qpc_now();
                     ctx->CopyResource(g_dx11.clear_snap_tex.Get(), tex.Get());
-                    g_dx11.perf.clear_ticks += qpc_now() - tc0;
                     g_dx11.clear_snap_key = key;
                     g_dx11.clear_snap_valid_this_frame = true;
                 }

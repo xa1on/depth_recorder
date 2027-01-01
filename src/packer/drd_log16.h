@@ -64,6 +64,9 @@ inline float reconcile_clear_depth(float reported_clear, const float* raw_f32, s
     std::sort(vals.begin(), vals.end());
     const float p05 = vals[vals.size() / 20];
     const float p95 = vals[(vals.size() * 19) / 20];
+    // Flat 2D menus, pause overlays, or cleared loading buffers carry no perspective depth spread;
+    // never let a degenerate frame override or infer Reversed-Z vs Forward-Z orientation.
+    if (p95 - p05 <= 1e-4f) return reported_clear;
     if (std::isfinite(reported_clear)) {
         if (reported_clear >= 0.5f && p95 < 0.5f) {
             if (out_overridden) *out_overridden = true;
