@@ -1,5 +1,6 @@
 // Multi-threaded C++20 offline ML dataset packer & QC inspector for depth_recorder clips.
 // Zero external dependencies beyond existing libzstd_static + local ffmpeg.exe.
+#include "common/win32_utils.h"
 #include "packer/drd_log16.h"
 #include "packer/fov_solver.h"
 #include "recorder/depth_zstd_writer.h"
@@ -21,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace fs = std::filesystem;
@@ -212,14 +214,17 @@ public:
         const uint64_t file_size = static_cast<uint64_t>(end_pos);
         in.seekg(0, std::ios::beg);
         in.read(reinterpret_cast<char*>(&hdr_), sizeof(hdr_));
+        const bool pf_ok = (hdr_.pixel_format == dr::kDrdPixelFormatFloat32Le ||
+                            hdr_.pixel_format == dr::kDrdPixelFormatLog16U16);
         if (!in.good() || std::memcmp(hdr_.magic, "DRD1", 4) != 0 ||
-            hdr_.version != dr::kDrdVersion || hdr_.pixel_format != dr::kDrdPixelFormatFloat32Le ||
+            hdr_.version != dr::kDrdVersion || !pf_ok ||
             hdr_.compression != dr::kDrdCompressionZstdByteShuffle ||
             hdr_.width == 0 || hdr_.height == 0 ||
             hdr_.width > dr::kDrdMaxDim || hdr_.height > dr::kDrdMaxDim) {
             return false;
         }
-        const uint64_t expected_ub = static_cast<uint64_t>(hdr_.width) * hdr_.height * 4;
+        const uint64_t bpp = (hdr_.pixel_format == dr::kDrdPixelFormatLog16U16) ? 2ULL : 4ULL;
+        const uint64_t expected_ub = static_cast<uint64_t>(hdr_.width) * hdr_.height * bpp;
         while (true) {
             dr::DrdFrameHeader fh{};
             in.read(reinterpret_cast<char*>(&fh), sizeof(fh));
@@ -238,6 +243,7 @@ public:
 
     size_t size() const { return entries_.size(); }
     const dr::DrdFileHeader& header() const { return hdr_; }
+    bool is_log16() const { return hdr_.pixel_format == dr::kDrdPixelFormatLog16U16; }
 
     // Reads raw compressed bytes sequentially (fast OS page-cache read).
     bool read_compressed(std::ifstream& in, size_t idx, std::vector<uint8_t>& out_blob) const {
@@ -249,12 +255,12 @@ public:
         return in.good();
     }
 
-    static bool decompress_shuf4(ZSTD_DCtx* dctx, const std::vector<uint8_t>& blob,
-                                 uint32_t width, uint32_t height,
-                                 std::vector<uint8_t>& out_shuf4) {
-        const size_t bytes = static_cast<size_t>(width) * height * 4;
-        out_shuf4.resize(bytes);
-        const size_t dsize = ZSTD_decompressDCtx(dctx, out_shuf4.data(), bytes, blob.data(), blob.size());
+    static bool decompress_shuf(ZSTD_DCtx* dctx, const std::vector<uint8_t>& blob,
+                                uint32_t width, uint32_t height, uint32_t bpp,
+                                std::vector<uint8_t>& out_shuf) {
+        const size_t bytes = static_cast<size_t>(width) * height * bpp;
+        out_shuf.resize(bytes);
+        const size_t dsize = ZSTD_decompressDCtx(dctx, out_shuf.data(), bytes, blob.data(), blob.size());
         return !ZSTD_isError(dsize) && dsize == bytes;
     }
 
@@ -426,15 +432,9 @@ public:
             cmd += L" -f rawvideo -pix_fmt yuv444p -";
         }
 
-        STARTUPINFOW si{sizeof(si)};
-        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-        si.wShowWindow = SW_HIDE;
-        si.hStdOutput = write_h;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-        si.hStdInput = nullptr;
-
         PROCESS_INFORMATION pi{};
-        const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        const bool ok = dr::spawn_process_with_handles(
+            cmd, CREATE_NO_WINDOW, nullptr, write_h, GetStdHandle(STD_ERROR_HANDLE), pi);
         CloseHandle(write_h);
         if (!ok) {
             CloseHandle(read_h);
@@ -464,7 +464,10 @@ public:
     void close() {
         if (pipe_) { CloseHandle(pipe_); pipe_ = nullptr; }
         if (proc_) {
-            WaitForSingleObject(proc_, 3000);
+            if (WaitForSingleObject(proc_, 3000) != WAIT_OBJECT_0) {
+                TerminateProcess(proc_, 1);
+                WaitForSingleObject(proc_, 2000);
+            }
             CloseHandle(proc_);
             proc_ = nullptr;
         }
@@ -509,51 +512,66 @@ bool stream_copy_micro_clip_mkv(
     int64_t start_pts_ns,
     size_t num_frames,
     std::vector<uint8_t>& out_mkv_bytes) {
-    static std::atomic<uint64_t> tmp_seq{0};
-    wchar_t tmp_dir[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmp_dir);
-    const fs::path tmp_path = fs::path(tmp_dir) /
-        (L"drp_sc_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++tmp_seq) + L".mkv");
-
     // Nudge seek timestamp +0.5ms past keyframe PTS so FFmpeg input-seek never rounds to the previous GOP.
     wchar_t ss_buf[64]{};
     const double ss_sec = std::max(0.0, static_cast<double>(start_pts_ns + 500000LL) / 1e9);
     std::swprintf(ss_buf, std::size(ss_buf), L"%.6f", ss_sec);
 
-    std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -y -hide_banner -loglevel error";
+    std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -hide_banner -loglevel error";
     if (start_pts_ns > 0) cmd += L" -ss " + std::wstring(ss_buf);
     cmd += L" -i \"" + src_mkv.wstring() + L"\" -frames:v " + std::to_wstring(num_frames) +
-           L" -c:v copy \"" + tmp_path.wstring() + L"\"";
+           L" -c:v copy -f matroska pipe:1";
 
-    STARTUPINFOW si{sizeof(si)};
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
+    HANDLE read_h = nullptr, write_h = nullptr;
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    WaitForSingleObject(pi.hProcess, 15000);
-    DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hProcess);
+    {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        if (!CreatePipe(&read_h, &write_h, &sa, 4 * 1024 * 1024)) {
+            std::fprintf(stderr, "stream_copy CreatePipe failed (err=%lu)\n", static_cast<unsigned long>(GetLastError()));
+            return false;
+        }
+        SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0);
 
-    bool read_ok = false;
-    if (exit_code == 0) {
-        std::ifstream in(tmp_path, std::ios::binary | std::ios::ate);
-        if (in.is_open()) {
-            const auto sz = in.tellg();
-            if (sz > 0) {
-                out_mkv_bytes.resize(static_cast<size_t>(sz));
-                in.seekg(0, std::ios::beg);
-                in.read(reinterpret_cast<char*>(out_mkv_bytes.data()), sz);
-                read_ok = in.good();
-            }
+        const bool ok = dr::spawn_process_with_handles(
+            cmd, CREATE_NO_WINDOW, nullptr, write_h, GetStdHandle(STD_ERROR_HANDLE), pi);
+        CloseHandle(write_h);
+        if (!ok) {
+            const DWORD err = GetLastError();
+            CloseHandle(read_h);
+            std::fprintf(stderr, "stream_copy CreateProcessW failed (err=%lu)\n", static_cast<unsigned long>(err));
+            return false;
         }
     }
-    std::error_code ec;
-    fs::remove(tmp_path, ec);
-    return read_ok;
+    CloseHandle(pi.hThread);
+
+    out_mkv_bytes.clear();
+    out_mkv_bytes.reserve(8 * 1024 * 1024);
+    uint8_t chunk[262144];
+    DWORD got = 0;
+    while (ReadFile(read_h, chunk, sizeof(chunk), &got, nullptr) && got > 0) {
+        out_mkv_bytes.insert(out_mkv_bytes.end(), chunk, chunk + got);
+    }
+    CloseHandle(read_h);
+
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 120000);
+    DWORD exit_code = 1;
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
+    CloseHandle(pi.hProcess);
+
+    if (wait_rc != WAIT_OBJECT_0 || exit_code != 0 || out_mkv_bytes.empty()) {
+        std::fprintf(stderr, "stream_copy failed: start_pts_ns=%lld frames=%zu wait=%lu rc=%lu bytes=%zu\n",
+                     static_cast<long long>(start_pts_ns), num_frames,
+                     static_cast<unsigned long>(wait_rc), static_cast<unsigned long>(exit_code),
+                     out_mkv_bytes.size());
+        out_mkv_bytes.clear();
+        return false;
+    }
+    return true;
 }
 
 bool encode_micro_clip_mkv_yuv444(
@@ -571,37 +589,36 @@ bool encode_micro_clip_mkv_yuv444(
     const fs::path tmp_path = fs::path(tmp_dir) /
         (L"drp_mc_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(++tmp_seq) + L".mkv");
 
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE read_h = nullptr, write_h = nullptr;
-    if (!CreatePipe(&read_h, &write_h, &sa, 16 * 1024 * 1024)) return false;
-    SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, 0);
-
     std::wstring cmd = L"\"" + ffmpeg + L"\" -nostdin -y -hide_banner -loglevel error "
                        L"-f rawvideo -pixel_format yuv444p -video_size " +
                        std::to_wstring(width) + L"x" + std::to_wstring(height) +
-                       L" -framerate " + std::to_wstring(fps) + L" -i pipe:0 ";
+                       L" -framerate " + std::to_wstring(fps) +
+                       L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc -i pipe:0 ";
+    const std::wstring color_tags = L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc";
     if (use_nvenc) {
         cmd += L"-c:v h264_nvenc -preset p4 -profile:v high444p -rc constqp -qp 12 -bf 0 -g " +
-               std::to_wstring(yuv_frames.size());
+               std::to_wstring(yuv_frames.size()) + color_tags;
     } else {
         cmd += L"-c:v libx264 -preset superfast -crf 8 -pix_fmt yuv444p -bf 0 -g " +
-               std::to_wstring(yuv_frames.size());
+               std::to_wstring(yuv_frames.size()) +
+               L" -x264-params colorprim=bt709:transfer=iec61966-2-1:colormatrix=bt709:fullrange=on" + color_tags;
     }
     cmd += L" \"" + tmp_path.wstring() + L"\"";
 
-    STARTUPINFOW si{sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = read_h;
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-
+    HANDLE read_h = nullptr, write_h = nullptr;
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    CloseHandle(read_h);
-    if (!ok) {
-        CloseHandle(write_h);
-        return false;
+    {
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        if (!CreatePipe(&read_h, &write_h, &sa, 16 * 1024 * 1024)) return false;
+        SetHandleInformation(write_h, HANDLE_FLAG_INHERIT, 0);
+
+        const bool ok = dr::spawn_process_with_handles(
+            cmd, CREATE_NO_WINDOW, read_h, GetStdHandle(STD_OUTPUT_HANDLE), GetStdHandle(STD_ERROR_HANDLE), pi);
+        CloseHandle(read_h);
+        if (!ok) {
+            CloseHandle(write_h);
+            return false;
+        }
     }
     CloseHandle(pi.hThread);
 
@@ -622,13 +639,18 @@ bool encode_micro_clip_mkv_yuv444(
     }
     CloseHandle(write_h);
 
-    WaitForSingleObject(pi.hProcess, 15000);
+    const DWORD wait_rc = WaitForSingleObject(pi.hProcess, 120000);
     DWORD exit_code = 1;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
+    if (wait_rc == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exit_code);
+    } else {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 5000);
+    }
     CloseHandle(pi.hProcess);
 
     bool read_ok = false;
-    if (write_ok && exit_code == 0) {
+    if (write_ok && wait_rc == WAIT_OBJECT_0 && exit_code == 0) {
         std::ifstream in(tmp_path, std::ios::binary | std::ios::ate);
         if (in.is_open()) {
             const auto sz = in.tellg();
@@ -642,6 +664,10 @@ bool encode_micro_clip_mkv_yuv444(
     }
     std::error_code ec;
     fs::remove(tmp_path, ec);
+    if (!read_ok) {
+        std::fprintf(stderr, "encode_micro_clip failed: write_ok=%d wait=%lu rc=%lu\n",
+                     write_ok ? 1 : 0, static_cast<unsigned long>(wait_rc), static_cast<unsigned long>(exit_code));
+    }
     return read_ok;
 }
 
@@ -687,7 +713,8 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
     fov_stride = std::max(1, fov_stride);
 
     const size_t n_frames = std::min(info.rows.size(), drd.size());
-    const bool is_rev = infer_is_reversed_z(info.clear_depth);
+    const bool drd_log16 = drd.is_log16();
+    const bool is_rev = drd_log16 ? (drd.header().reserved != 0) : infer_is_reversed_z(info.clear_depth);
 
     std::vector<size_t> qc_indices;
     for (size_t i = 0; i < n_frames; i += static_cast<size_t>(std::max(1, qc_stride))) qc_indices.push_back(i);
@@ -724,7 +751,7 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
     const uint32_t half_h = std::max(1u, info.height / 2);
     std::atomic<bool> decomp_failed{false};
     parallel_for(all_idx.size(), threads, [&](size_t k, unsigned tid) {
-        if (!DrdIndex::decompress_shuf4(dctxs[tid], blobs[k], info.width, info.height, shuf_scratch[tid])) {
+        if (!DrdIndex::decompress_shuf(dctxs[tid], blobs[k], info.width, info.height, drd_log16 ? 2u : 4u, shuf_scratch[tid])) {
             decomp_failed.store(true, std::memory_order_relaxed);
             return;
         }
@@ -732,9 +759,13 @@ int cmd_inspect(const fs::path& clip_dir, int qc_stride, int fov_pairs, int fov_
         bool need_disp = false;
         for (auto [a, b] : pairs) if (a == fidx || b == fidx) { need_disp = true; break; }
         if (need_disp) disps[k].resize(static_cast<size_t>(half_w) * half_h);
-        qc_res[k] = convert_shuf4_to_shuf2_log16_and_qc(
-            shuf_scratch[tid].data(), info.width, info.height, info.clear_depth, true,
-            nullptr, nullptr, need_disp ? disps[k].data() : nullptr);
+        qc_res[k] = drd_log16
+            ? qc_and_disp_from_shuf2_log16(
+                  shuf_scratch[tid].data(), info.width, info.height,
+                  need_disp ? disps[k].data() : nullptr)
+            : convert_shuf4_to_shuf2_log16_and_qc(
+                  shuf_scratch[tid].data(), info.width, info.height, info.clear_depth, true,
+                  nullptr, nullptr, need_disp ? disps[k].data() : nullptr);
     });
     for (auto* d : dctxs) ZSTD_freeDCtx(d);
     if (decomp_failed.load(std::memory_order_relaxed)) {
@@ -906,6 +937,14 @@ struct ShardState {
     }
 };
 
+// Cooperatively pauses packing while depth_recorder is actively recording (must never be called while holding a mutex).
+void wait_if_paused(HANDLE resume_ev, const std::atomic<bool>* stop_flag = nullptr) {
+    if (!resume_ev) return;
+    while (WaitForSingleObject(resume_ev, 50) == WAIT_TIMEOUT) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
+    }
+}
+
 int pack_one_clip(
     const fs::path& clip_dir,
     ShardState& shard,
@@ -917,7 +956,8 @@ int pack_one_clip(
     int fov_step,
     bool mask_post_clear,
     int max_windows,
-    unsigned threads) {
+    unsigned threads,
+    HANDLE resume_ev = nullptr) {
     const auto t_start = std::chrono::steady_clock::now();
     ClipInfo info;
     if (!load_clip_info(clip_dir, info)) {
@@ -946,7 +986,8 @@ int pack_one_clip(
     const size_t half_pixels = static_cast<size_t>(half_w) * half_h;
     const double nominal_dt = 1000.0 / std::max<double>(info.target_fps, 1.0);
     const double max_dt = nominal_dt * 2.5;
-    const bool is_rev = infer_is_reversed_z(info.clear_depth);
+    const bool drd_log16 = drd.is_log16();
+    const bool is_rev = drd_log16 ? (drd.header().reserved != 0) : infer_is_reversed_z(info.clear_depth);
 
     const size_t max_stream = (max_windows > 0)
         ? std::min(n_frames, static_cast<size_t>(max_windows - 1) * static_cast<size_t>(clip_stride) + static_cast<size_t>(clip_len))
@@ -955,7 +996,8 @@ int pack_one_clip(
     // Scan MKV keyframes & exact PTS (~10 ms): enables zero-reencode stream-copy + 640 FPS half-gray decode!
     MkvKeyframeIndex mkv_idx;
     const bool have_mkv_idx = mkv_idx.open(info.mkv_path);
-    const bool stream_copy_mode = have_mkv_idx && mkv_idx.supports_stream_copy(clip_len, max_stream);
+    const bool stream_copy_mode =
+        have_mkv_idx && (clip_stride % clip_len == 0) && mkv_idx.supports_stream_copy(clip_len, max_stream);
 
     // Pre-create per-thread ZSTD_DCtx + 8.3 MB scratch once (eliminates per-frame VirtualAlloc page faults).
     std::vector<ZSTD_DCtx*> dctxs(threads);
@@ -1016,6 +1058,7 @@ int pack_one_clip(
             std::vector<BufferedFrame> batch;
             batch.reserve(batch_n);
             for (size_t k = 0; k < batch_n; ++k) {
+                wait_if_paused(resume_ev, &pf_stop);
                 if (pf_stop.load(std::memory_order_relaxed)) break;
                 BufferedFrame fr = acquire_frame();
                 fr.idx = cur + k;
@@ -1058,6 +1101,7 @@ int pack_one_clip(
 
     size_t packed_windows = 0;
     size_t qc_rejected = 0;
+    std::unordered_map<std::string, size_t> qc_reasons;
     std::atomic<size_t> enc_done_windows{0};
     std::atomic<size_t> progress_cursor{0};
     std::atomic<size_t> progress_queued{0};
@@ -1127,6 +1171,7 @@ int pack_one_clip(
                     for (auto& f : job.frames) release_frame(std::move(f));
                     continue;
                 }
+                wait_if_paused(resume_ev);
 
                 const size_t W = job.frames.size();
                 std::vector<uint8_t> color_blob;
@@ -1135,9 +1180,15 @@ int pack_one_clip(
                     if (job.use_stream_copy) {
                         color_ok = stream_copy_micro_clip_mkv(ffmpeg, info.mkv_path, job.start_pts_ns, W, color_blob);
                     } else {
+                        const size_t yuv_bytes = pixels * 3;
+                        bool bufs_valid = true;
                         std::vector<const uint8_t*> yuv_ptrs(W);
-                        for (size_t k = 0; k < W; ++k) yuv_ptrs[k] = job.frames[k].color_buf.data();
-                        color_ok = encode_micro_clip_mkv_yuv444(ffmpeg, yuv_ptrs, info.width, info.height, info.target_fps, use_nvenc, color_blob);
+                        for (size_t k = 0; k < W; ++k) {
+                            if (job.frames[k].color_buf.size() < yuv_bytes) { bufs_valid = false; break; }
+                            yuv_ptrs[k] = job.frames[k].color_buf.data();
+                        }
+                        color_ok = bufs_valid &&
+                            encode_micro_clip_mkv_yuv444(ffmpeg, yuv_ptrs, info.width, info.height, info.target_fps, use_nvenc, color_blob);
                     }
                 });
 
@@ -1163,6 +1214,13 @@ int pack_one_clip(
                 job.frames.clear();
 
                 if (!color_ok || ZSTD_isError(csize)) {
+                    if (!color_ok) {
+                        std::fprintf(stderr, "Worker failed on micro-clip %zu: color %s failed\n",
+                                     job.win_idx, job.use_stream_copy ? "stream_copy" : "encode");
+                    } else {
+                        std::fprintf(stderr, "Worker failed on micro-clip %zu: zstd error: %s\n",
+                                     job.win_idx, ZSTD_getErrorName(csize));
+                    }
                     enc_ok.store(false, std::memory_order_release);
                     continue;
                 }
@@ -1217,10 +1275,12 @@ int pack_one_clip(
 
                 {
                     std::lock_guard tlk(tar_mtx);
+                    if (!enc_ok.load(std::memory_order_acquire)) continue;
                     if (!shard.ensure_open() ||
                         !shard.tar.add_file(ks + ".color.mkv", color_blob.data(), color_blob.size()) ||
                         !shard.tar.add_file(ks + ".depth.u16.zst", comp_buf.data(), csize) ||
                         !shard.tar.add_file(ks + ".json", meta_str.data(), meta_str.size())) {
+                        std::fprintf(stderr, "Worker failed on micro-clip %zu: shard tar write failed\n", job.win_idx);
                         enc_ok.store(false, std::memory_order_release);
                         continue;
                     }
@@ -1261,6 +1321,7 @@ int pack_one_clip(
         for (size_t k = 0; k < W; ++k) if (need_pyr[k]) unique_pyr_ks.push_back(k);
 
         // Build each frame's 4-level grayscale pyramid ONCE instead of twice across overlapping pairs.
+        wait_if_paused(resume_ev);
         std::vector<GrayPyramid> pyrs(W);
         parallel_for(unique_pyr_ks.size(), threads, [&](size_t ui, unsigned) {
             const size_t k = unique_pyr_ks[ui];
@@ -1272,6 +1333,7 @@ int pack_one_clip(
             }
         });
 
+        wait_if_paused(resume_ev);
         std::vector<PairFovEstimate> ests(W);
         parallel_for(solve_ks.size(), threads, [&](size_t si, unsigned) {
             const size_t k = solve_ks[si];
@@ -1348,19 +1410,38 @@ int pack_one_clip(
         progress_cursor.store(cursor, std::memory_order_relaxed);
         emit_progress(false);
 
-        // Parallel fused ZSTD decompress + AVX2 unshuffle4->log16->shuf2 + QC + half-res disparity
+        // Parallel fused ZSTD decompress + log16 + QC + half-res disparity
+        wait_if_paused(resume_ev);
         const auto td0 = std::chrono::steady_clock::now();
         parallel_for(incoming.size(), threads, [&](size_t k, unsigned tid) {
-            if (!DrdIndex::decompress_shuf4(dctxs[tid], incoming[k].drd_blob, info.width, info.height, shuf_scratch[tid])) {
+            if (!DrdIndex::decompress_shuf(dctxs[tid], incoming[k].drd_blob, info.width, info.height, drd_log16 ? 2u : 4u, shuf_scratch[tid])) {
                 incoming[k].qc.passed = false;
                 return;
             }
             incoming[k].u16_lo.resize(pixels);
             incoming[k].u16_hi.resize(pixels);
             incoming[k].disp_half.resize(half_pixels);
-            incoming[k].qc = convert_shuf4_to_shuf2_log16_and_qc(
-                shuf_scratch[tid].data(), info.width, info.height, info.clear_depth, mask_post_clear,
-                incoming[k].u16_lo.data(), incoming[k].u16_hi.data(), incoming[k].disp_half.data());
+            if (drd_log16) {
+                std::memcpy(incoming[k].u16_lo.data(), shuf_scratch[tid].data(), pixels);
+                std::memcpy(incoming[k].u16_hi.data(), shuf_scratch[tid].data() + pixels, pixels);
+                incoming[k].qc = qc_and_disp_from_shuf2_log16(
+                    shuf_scratch[tid].data(), info.width, info.height, incoming[k].disp_half.data());
+            } else {
+                incoming[k].qc = convert_shuf4_to_shuf2_log16_and_qc(
+                    shuf_scratch[tid].data(), info.width, info.height, info.clear_depth, mask_post_clear,
+                    incoming[k].u16_lo.data(), incoming[k].u16_hi.data(), incoming[k].disp_half.data());
+            }
+            if (incoming[k].qc.passed) {
+                const uint32_t lw = stream_copy_mode ? half_w : info.width;
+                const uint32_t lh = stream_copy_mode ? half_h : info.height;
+                if (incoming[k].color_buf.size() >= static_cast<size_t>(lw) * lh) {
+                    const char* rgb_reason = nullptr;
+                    if (!check_luma_qc(incoming[k].color_buf.data(), lw, lh, &rgb_reason)) {
+                        incoming[k].qc.passed = false;
+                        incoming[k].qc.reason = rgb_reason;
+                    }
+                }
+            }
         });
         t_drd_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - td0).count();
 
@@ -1372,6 +1453,7 @@ int pack_one_clip(
         for (auto& fr : incoming) {
             if (!fr.qc.passed) {
                 ++qc_rejected;
+                if (fr.qc.reason) ++qc_reasons[fr.qc.reason];
                 clear_run();
                 release_frame(std::move(fr));
                 continue;
@@ -1390,6 +1472,11 @@ int pack_one_clip(
             run_buf.push_back(std::move(fr));
 
             while (run_buf.size() >= static_cast<size_t>(clip_len)) {
+                if (stream_copy_mode && !mkv_idx.is_keyframe(run_buf[0].idx)) {
+                    release_frame(std::move(run_buf[0]));
+                    run_buf.erase(run_buf.begin());
+                    continue;
+                }
                 if (!flush_window(0)) {
                     std::fprintf(stderr, "Error writing micro-clip %zu for %s\n", packed_windows, clip_dir.string().c_str());
                     stop_prefetch();
@@ -1423,9 +1510,20 @@ int pack_one_clip(
     const double fps_eff = elapsed > 0 ? static_cast<double>(packed_frames) / elapsed : 0.0;
     const double d_mbf = packed_frames ? (static_cast<double>(tot_depth_bytes.load()) / 1e6 / packed_frames) : 0.0;
     const double c_mbf = packed_frames ? (static_cast<double>(tot_color_bytes.load()) / 1e6 / packed_frames) : 0.0;
-    std::printf("Packed %s: %zu micro-clips (%zuf) in %.2fs (%.1f fps) | qc_rej=%zu | depth=%.3f MB/f | color=%.3f MB/f | enc=%s\n",
+    std::string rej_detail;
+    if (!qc_reasons.empty()) {
+        std::vector<std::pair<std::string, size_t>> sorted(qc_reasons.begin(), qc_reasons.end());
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        rej_detail = " (";
+        for (size_t i = 0; i < sorted.size() && i < 3; ++i) {
+            if (i) rej_detail += ", ";
+            rej_detail += sorted[i].first + ":" + std::to_string(sorted[i].second);
+        }
+        rej_detail += ")";
+    }
+    std::printf("Packed %s: %zu micro-clips (%zuf) in %.2fs (%.1f fps) | qc_rej=%zu%s | depth=%.3f MB/f | color=%.3f MB/f | enc=%s\n",
                 clip_dir.filename().string().c_str(), packed_windows, packed_frames, elapsed, fps_eff,
-                qc_rejected, d_mbf, c_mbf, stream_copy_mode ? "copy(-g48)" : (use_nvenc ? "h264_nvenc" : "libx264"));
+                qc_rejected, rej_detail.c_str(), d_mbf, c_mbf, stream_copy_mode ? "copy(-g48)" : (use_nvenc ? "h264_nvenc" : "libx264"));
     std::printf("  stage breakdown: mkv_wait=%.2fs drd+log16=%.2fs fov=%.2fs (async prefetch + 3x enc overlapped)\n",
                 t_read_s, t_drd_s, t_fov_s);
     return 0;
@@ -1437,7 +1535,7 @@ void print_usage() {
         "  drd_packer inspect <clip_dir> [--qc-stride 10] [--fov-pairs 16] [--fov-stride 3] [--threads N] [-v]\n"
         "  drd_packer pack <clip_or_recordings_dir> --out <shards_dir> [--clip-len 48] [--clip-stride 48]\n"
         "                  [--shard-mb 384] [--zstd-level 3] [--fov-step 2] [--max-windows 0] [--threads N]\n"
-        "                  [--software-encoder] [--keep-post-clear]");
+        "                  [--software-encoder] [--keep-post-clear] [--resume-event <win32_event_name>]");
 }
 
 } // namespace
@@ -1470,6 +1568,7 @@ int main(int argc, char** argv) {
         int clip_len = 48, clip_stride = 48, zstd_level = 3, fov_step = 2, max_windows = 0;
         double shard_mb = 384.0;
         bool software_enc = false, mask_post_clear = true;
+        std::string resume_event_name;
         for (int i = 3; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--out" && i + 1 < argc) out_dir = fs::u8path(argv[++i]);
@@ -1485,11 +1584,20 @@ int main(int argc, char** argv) {
             else if (a == "--threads" && i + 1 < argc) threads = static_cast<unsigned>(std::clamp(std::atoi(argv[++i]), 1, 64));
             else if (a == "--software-encoder") software_enc = true;
             else if (a == "--keep-post-clear") mask_post_clear = false;
+            else if (a == "--resume-event" && i + 1 < argc) resume_event_name = argv[++i];
         }
         if (out_dir.empty()) {
             std::fprintf(stderr, "--out <shards_dir> is required.\n");
             return 1;
         }
+        HANDLE resume_ev = nullptr;
+        if (!resume_event_name.empty()) {
+            resume_ev = OpenEventW(SYNCHRONIZE, FALSE, utf8_to_wide(resume_event_name).c_str());
+        }
+        struct HandleGuard {
+            HANDLE h = nullptr;
+            ~HandleGuard() { if (h) CloseHandle(h); }
+        } resume_guard{resume_ev};
 
         std::vector<fs::path> clips;
         if (fs::is_regular_file(input_path / "clip_meta.json")) {
@@ -1508,6 +1616,7 @@ int main(int argc, char** argv) {
         }
 
         fs::create_directories(out_dir);
+        wait_if_paused(resume_ev);
         const std::wstring ffmpeg = find_ffmpeg_exe();
         ClipInfo probe_info;
         load_clip_info(clips[0], probe_info);
@@ -1517,13 +1626,17 @@ int main(int argc, char** argv) {
         shard.root_dir = out_dir;
         shard.max_bytes = static_cast<uint64_t>(shard_mb * 1024.0 * 1024.0);
         for (const auto& cd : clips) {
+            wait_if_paused(resume_ev);
             if (pack_one_clip(cd, shard, ffmpeg, use_nvenc, clip_len, clip_stride, zstd_level,
-                              fov_step, mask_post_clear, max_windows, threads) != 0) {
-                shard.tar.close();
+                              fov_step, mask_post_clear, max_windows, threads, resume_ev) != 0) {
+                shard.tar.abort();
                 return 1;
             }
         }
-        shard.tar.close();
+        if (!shard.tar.close()) {
+            std::fprintf(stderr, "Failed to finalize final shard.\n");
+            return 1;
+        }
         std::printf("Wrote %zu WebDataset shard(s) to %s\n", shard.written_shards.size(), out_dir.string().c_str());
         return 0;
     }

@@ -77,6 +77,8 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
             app.discard_output = true;
         } else if (arg == L"--software-encoder") {
             app.software_encoder = true;
+        } else if (arg == L"--ml-nvenc") {
+            app.prefer_ml_nvenc = true;
         } else if (arg == L"--warmup-encoder") {
             warmup_encoder = true;
         } else if (arg == L"--no-depth") {
@@ -203,8 +205,9 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int) {
     writer.join();
     consumer.join();
     if (auto* cfg = app.config_view.get()) {
+        InterlockedExchange(&cfg->target_pid, -1);
         InterlockedIncrement(&cfg->unload_seq);
-        Sleep(150);
+        Sleep(300);
     }
     return rc;
 }

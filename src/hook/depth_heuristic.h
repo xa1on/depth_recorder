@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace dr {
@@ -17,10 +18,12 @@ struct DepthCandidate {
     uint32_t draw_calls = 0;
     uint32_t prev_draw_calls = 0;
     uint32_t clears = 0;
+    uint32_t prev_clears = 0;
     uint32_t draws_since_clear = 0;
     uint32_t best_clear_snap_draws = 0;
     uint64_t last_frame = 0;
     DepthRegion region;
+    float last_clear_depth = std::numeric_limits<float>::quiet_NaN();
 };
 
 class DepthHeuristic {
@@ -29,6 +32,7 @@ public:
         current_frame_ = frame_idx;
         for (auto& c : candidates_) {
             if (c.draw_calls > 0) c.prev_draw_calls = c.draw_calls;
+            if (c.draw_calls > 0 || c.clears > 0) c.prev_clears = c.clears;
             c.draw_calls = 0;
             c.clears = 0;
             c.draws_since_clear = 0;
@@ -87,11 +91,23 @@ public:
         return 0;
     }
 
-    void record_clear(uint64_t key, uint32_t w, uint32_t h, uint32_t swap_w, uint32_t swap_h) {
+    // True only when the previous completed frame cleared this depth buffer >=2 times
+    // (distinguishes genuine mid-frame viewmodel/overlay clears from a single start-of-frame clear
+    // in multithreaded/pipelined DX12/Vulkan engines).
+    bool has_multi_clear_history(uint64_t key) const {
+        for (const auto& c : candidates_) {
+            if (c.key == key) return c.prev_clears >= 2;
+        }
+        return false;
+    }
+
+    void record_clear(uint64_t key, uint32_t w, uint32_t h, uint32_t swap_w, uint32_t swap_h,
+                      float clear_depth = std::numeric_limits<float>::quiet_NaN()) {
         if (!key || !is_plausible_size(w, h, swap_w, swap_h)) return;
         auto& c = get_or_add(key, w, h);
         c.clears++;
         c.draws_since_clear = 0;
+        if (std::isfinite(clear_depth)) c.last_clear_depth = clear_depth;
         c.last_frame = current_frame_;
     }
 
@@ -152,7 +168,7 @@ private:
                 return c;
             }
         }
-        candidates_.push_back({key, w, h, 0, 0, 0, 0, 0, current_frame_});
+        candidates_.push_back({key, w, h, 0, 0, 0, 0, 0, 0, current_frame_});
         return candidates_.back();
     }
 

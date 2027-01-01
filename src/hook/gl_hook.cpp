@@ -824,11 +824,11 @@ bool copy_pbo_to(GLuint pbo, uint32_t w, uint32_t h, uint32_t bpp, uint8_t* dst,
     if (src) {
         const size_t row_bytes = static_cast<size_t>(w) * bpp;
         if (!flip_vertical) {
-            std::memcpy(dst, src, row_bytes * h);
+            memcpy_streaming(dst, src, row_bytes * h);
         } else {
             for (uint32_t y = 0; y < h; ++y) {
-                std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                            src + static_cast<size_t>(h - 1 - y) * row_bytes, row_bytes);
+                memcpy_streaming(dst + static_cast<size_t>(y) * row_bytes,
+                                 src + static_cast<size_t>(h - 1 - y) * row_bytes, row_bytes);
             }
         }
         const bool valid = g_gl_fn.UnmapBuffer(kGL_PIXEL_PACK_BUFFER) == GL_TRUE;

@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <emmintrin.h>
 #include <mutex>
 #include <string>
 
@@ -236,11 +237,16 @@ inline CaptureDecision decide_capture(SharedConfig* cfg, const IpcRing& ring, bo
         cadence.last_cap_qpc = 0;
         cadence.last_preview_qpc = 0;
     }
-    if (!have_slot || !d.ipc_active) return d;
+    if (!d.ipc_active) return d;
     if (cfg->recording != 0) {
-        d.is_recording = should_capture_recording_now(now_qpc, qpc_freq,
+        const bool due = should_capture_recording_now(now_qpc, qpc_freq,
                                                       static_cast<uint32_t>(cfg->target_rec_fps), cadence.last_cap_qpc);
-    } else if (cfg->preview_enabled != 0) {
+        if (due && !have_slot) {
+            InterlockedIncrement(&cfg->dropped_frames);
+            return d;
+        }
+        d.is_recording = due;
+    } else if (have_slot && cfg->preview_enabled != 0) {
         d.is_preview = should_capture_preview_now(now_qpc, qpc_freq, cadence.last_preview_qpc);
     }
     return d;

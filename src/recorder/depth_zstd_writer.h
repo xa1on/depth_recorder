@@ -1,4 +1,6 @@
 #pragma once
+#include "packer/drd_log16.h"
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -6,6 +8,8 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -17,6 +21,7 @@ namespace dr {
 
 inline constexpr uint32_t kDrdVersion = 1;
 inline constexpr uint32_t kDrdPixelFormatFloat32Le = 1;
+inline constexpr uint32_t kDrdPixelFormatLog16U16 = 2;
 inline constexpr uint32_t kDrdCompressionZstdByteShuffle = 1;
 inline constexpr uint32_t kDrdMaxDim = 16384;
 
@@ -99,14 +104,16 @@ class ZstdDepthWriter {
 public:
     ~ZstdDepthWriter() { close(); }
 
-    bool open(const std::wstring& path, uint32_t width, uint32_t height, int level = 1) {
+    bool open(const std::wstring& path, uint32_t width, uint32_t height, int level = 1,
+              float clear_depth = std::numeric_limits<float>::quiet_NaN()) {
         close();
         if (!width || !height || width > kDrdMaxDim || height > kDrdMaxDim) return false;
 
-        file_buf_.resize(4 * 1024 * 1024);
-        file_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
+        file_.clear();
         file_.open(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
         if (!file_.is_open()) return false;
+        file_buf_.resize(4 * 1024 * 1024);
+        file_.rdbuf()->pubsetbuf(file_buf_.data(), static_cast<std::streamsize>(file_buf_.size()));
 
         cctx_ = ZSTD_createCCtx();
         if (!cctx_) {
@@ -117,25 +124,34 @@ public:
         height_ = height;
         pixels_ = static_cast<size_t>(width) * height;
         frame_bytes_ = pixels_ * 4;
-        // nbWorkers=0 at <=1080p (~134 FPS) leaves CPU cores free for 300+ FPS games;
+        // When clear_depth is known on frame 0, encode directly to 2-plane byte-shuffled 16-bit log-disparity
+        // (bit-exact to drd_packer's training format, ~6-8x smaller live disk writes: ~35-55 MB/s vs ~275-350 MB/s).
+        // Fall back to full float32 DRD1 whenever clear_depth is unknown so we never mis-orient Forward-Z/Reversed-Z.
+        use_log16_ = std::isfinite(clear_depth);
+        clear_depth_ = clear_depth;
+        is_reversed_z_ = use_log16_ ? (clear_depth < 0.5f) : true;
+        uncompressed_bytes_ = use_log16_ ? (pixels_ * 2) : frame_bytes_;
+        // nbWorkers=0 at <=1080p leaves CPU cores free for 300+ FPS games;
         // nbWorkers=2 above 1080p (1440p/4K) keeps live depth compression >150 FPS with zero drops.
-        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, level);
+        // Live log16 uses fast level -3 (drd_packer re-compresses 48-frame blocks offline at level 3).
+        const int eff_level = (use_log16_ && level == 1) ? -3 : level;
+        ZSTD_CCtx_setParameter(cctx_, ZSTD_c_compressionLevel, eff_level);
         ZSTD_CCtx_setParameter(cctx_, ZSTD_c_nbWorkers, pixels_ > 2'500'000 ? 2 : 0);
         frame_count_ = 0;
+        total_compressed_bytes_ = 0;
         stopping_ = false;
         worker_failed_ = false;
 
-        shuffle_buf_.resize(frame_bytes_);
-        compress_buf_.resize(ZSTD_compressBound(frame_bytes_));
+        shuffle_buf_.resize(uncompressed_bytes_);
+        compress_buf_.resize(ZSTD_compressBound(uncompressed_bytes_));
         pending_.clear();
         free_bufs_.clear();
-        for (size_t i = 0; i < kMaxQueued; ++i) {
-            free_bufs_.emplace_back(frame_bytes_);
-        }
 
         DrdFileHeader hdr{};
         hdr.width = width;
         hdr.height = height;
+        hdr.pixel_format = use_log16_ ? kDrdPixelFormatLog16U16 : kDrdPixelFormatFloat32Le;
+        hdr.reserved = use_log16_ ? (is_reversed_z_ ? 1u : 0u) : 0u;
         file_.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!file_.good()) {
             close();
@@ -147,24 +163,39 @@ public:
     }
 
     bool write_frame(const uint8_t* raw_float32_bytes, uint32_t byte_count,
-                     uint64_t capture_frame_index, int64_t qpc_timestamp) {
+                     uint64_t capture_frame_index, int64_t qpc_timestamp,
+                     std::shared_ptr<const void> shared_owner = {}) {
         if (!file_.is_open() || !cctx_ || !raw_float32_bytes || byte_count != frame_bytes_) return false;
+        if (shared_owner) {
+            // Zero-copy path: keep caller's shared buffer alive until compression finishes.
+            std::unique_lock lock(queue_mutex_);
+            queue_cv_.wait(lock, [&] { return pending_.size() < kMaxQueued || worker_failed_ || stopping_; });
+            if (worker_failed_ || stopping_) return false;
+            pending_.push_back({{}, std::move(shared_owner), raw_float32_bytes, capture_frame_index, qpc_timestamp});
+            lock.unlock();
+            queue_cv_.notify_one();
+            return true;
+        }
         std::vector<uint8_t> buf;
         {
             std::unique_lock lock(queue_mutex_);
-            queue_cv_.wait(lock, [&] { return !free_bufs_.empty() || worker_failed_ || stopping_; });
+            queue_cv_.wait(lock, [&] { return pending_.size() < kMaxQueued || worker_failed_ || stopping_; });
             if (worker_failed_ || stopping_) return false;
-            buf = std::move(free_bufs_.back());
-            free_bufs_.pop_back();
+            if (!free_bufs_.empty()) {
+                buf = std::move(free_bufs_.back());
+                free_bufs_.pop_back();
+            }
         }
+        if (buf.size() != frame_bytes_) buf.resize(frame_bytes_);
         std::memcpy(buf.data(), raw_float32_bytes, frame_bytes_);
+        const uint8_t* ptr = buf.data();
         {
             std::lock_guard lock(queue_mutex_);
             if (worker_failed_ || stopping_) {
                 free_bufs_.push_back(std::move(buf));
                 return false;
             }
-            pending_.push_back({std::move(buf), capture_frame_index, qpc_timestamp});
+            pending_.push_back({std::move(buf), {}, ptr, capture_frame_index, qpc_timestamp});
         }
         queue_cv_.notify_one();
         return true;
@@ -199,19 +230,25 @@ public:
     }
 
     bool is_open() const { return file_.is_open(); }
+    bool is_log16() const { return use_log16_; }
     uint32_t frames_written() const { return frame_count_; }
+    uint64_t total_compressed_bytes() const { return total_compressed_bytes_; }
+    double avg_mb_per_frame() const {
+        return frame_count_ ? (static_cast<double>(total_compressed_bytes_) / static_cast<double>(frame_count_) / 1e6) : 0.0;
+    }
 
 private:
-    static constexpr size_t kMaxQueued = 4;
+    static constexpr size_t kMaxQueued = 8;
 
     struct QueuedFrame {
         std::vector<uint8_t> raw;
+        std::shared_ptr<const void> owner;
+        const uint8_t* ptr = nullptr;
         uint64_t capture_frame_index = 0;
         int64_t qpc_timestamp = 0;
     };
 
     void worker_loop() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         while (true) {
             QueuedFrame job;
             {
@@ -223,27 +260,38 @@ private:
             }
 
             bool ok = false;
-            if (!worker_failed_) {
-                byte_shuffle_4(job.raw.data(), shuffle_buf_.data(), pixels_);
+            if (!worker_failed_ && job.ptr) {
+                if (use_log16_) {
+                    dr::packer::convert_f32_to_shuf2_log16(
+                        reinterpret_cast<const float*>(job.ptr),
+                        width_, height_, clear_depth_, true,
+                        shuffle_buf_.data(), shuffle_buf_.data() + pixels_);
+                } else {
+                    byte_shuffle_4(job.ptr, shuffle_buf_.data(), pixels_);
+                }
                 const size_t csize = ZSTD_compress2(cctx_, compress_buf_.data(), compress_buf_.size(),
-                                                    shuffle_buf_.data(), frame_bytes_);
+                                                    shuffle_buf_.data(), uncompressed_bytes_);
                 if (!ZSTD_isError(csize)) {
                     DrdFrameHeader fhdr{};
                     fhdr.capture_frame_index = job.capture_frame_index;
                     fhdr.qpc_timestamp = job.qpc_timestamp;
                     fhdr.compressed_bytes = static_cast<uint32_t>(csize);
-                    fhdr.uncompressed_bytes = static_cast<uint32_t>(frame_bytes_);
+                    fhdr.uncompressed_bytes = static_cast<uint32_t>(uncompressed_bytes_);
                     file_.write(reinterpret_cast<const char*>(&fhdr), sizeof(fhdr));
                     file_.write(reinterpret_cast<const char*>(compress_buf_.data()), static_cast<std::streamsize>(csize));
                     ok = file_.good();
-                    if (ok) ++frame_count_;
+                    if (ok) {
+                        ++frame_count_;
+                        total_compressed_bytes_ += csize;
+                    }
                 }
             }
 
+            job.owner.reset();
             {
                 std::lock_guard lock(queue_mutex_);
                 if (!ok) worker_failed_ = true;
-                free_bufs_.push_back(std::move(job.raw));
+                if (!job.raw.empty()) free_bufs_.push_back(std::move(job.raw));
             }
             queue_cv_.notify_all();
         }
@@ -256,7 +304,12 @@ private:
     uint32_t height_ = 0;
     size_t pixels_ = 0;
     size_t frame_bytes_ = 0;
+    size_t uncompressed_bytes_ = 0;
+    bool use_log16_ = false;
+    bool is_reversed_z_ = true;
+    float clear_depth_ = std::numeric_limits<float>::quiet_NaN();
     uint32_t frame_count_ = 0;
+    uint64_t total_compressed_bytes_ = 0;
     std::vector<uint8_t> shuffle_buf_;
     std::vector<uint8_t> compress_buf_;
 

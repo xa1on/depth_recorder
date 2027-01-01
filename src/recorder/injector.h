@@ -50,6 +50,16 @@ inline bool process_has_module_path(HANDLE proc, const std::wstring& dll_path) {
 
 inline SameArchInjectResult inject_dll_same_arch(HANDLE proc, const std::wstring& dll_path) {
     SameArchInjectResult res{};
+    // Wait briefly if an earlier detach is still unloading the DLL; calling LoadLibraryW while still
+    // mapped bumps the loader refcount to 2 and permanently strands the DLL after FreeLibraryAndExitThread.
+    for (int i = 0; i < 30 && process_has_module_path(proc, dll_path); ++i) {
+        Sleep(25);
+    }
+    if (process_has_module_path(proc, dll_path)) {
+        res.step = L"Waiting for previous capture DLL to unload";
+        res.error = ERROR_BUSY;
+        return res;
+    }
     const size_t bytes = (dll_path.size() + 1) * sizeof(wchar_t);
     void* remote_mem = VirtualAllocEx(proc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     if (!remote_mem) {

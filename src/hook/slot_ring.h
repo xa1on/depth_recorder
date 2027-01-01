@@ -84,7 +84,8 @@ struct CaptureSlotTracker {
         const uint32_t depth_bytes = static_cast<uint32_t>(depth_bytes_u64);
         uint8_t* dst = ring.begin_push(color_bytes + depth_bytes);
         if (!dst) {
-            if (cfg && !s.preview_only) InterlockedIncrement(&cfg->dropped_frames);
+            // Leave slot pending to retry next Present; do NOT increment dropped_frames here
+            // (a genuine drop is counted once per missed capture tick in decide_capture when all slots fill).
             return false;
         }
 

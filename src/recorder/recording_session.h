@@ -12,6 +12,7 @@ void finish_recording(RecorderAppState& app, FrameInbox& inbox, bool success,
                       std::wstring message, std::wstring folder = {});
 void autopack_loop(RecorderAppState& app);
 void enqueue_autopack(RecorderAppState& app, const std::wstring& clip_folder);
+void cancel_autopack(RecorderAppState& app);
 void stop_autopack(RecorderAppState& app);
 
 } // namespace dr

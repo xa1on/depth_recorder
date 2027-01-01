@@ -3,9 +3,52 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#endif
 #include <windows.h>
 
 namespace dr {
+
+// Non-temporal streaming copy for large GPU staging -> IpcRing and IpcRing -> FramePacket transfers.
+// Uses SSE2 _mm_stream_si128 (zero AVX/SSE transition penalty in non-AVX2 hook DLLs) to bypass
+// L1/L2/L3 write-allocate so moving 16+ MB/frame never evicts the game's working set.
+inline void memcpy_streaming(uint8_t* dst, const uint8_t* src, size_t bytes) {
+    if (!bytes) return;
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+    if (bytes < 256) {
+        std::memcpy(dst, src, bytes);
+        return;
+    }
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(dst) & 15u;
+    if (mis) {
+        const size_t head = 16u - mis;
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        bytes -= head;
+    }
+    size_t i = 0;
+    for (; i + 64 <= bytes; i += 64) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 16));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 32));
+        const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i + 48));
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i), v0);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 16), v1);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 32), v2);
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i + 48), v3);
+    }
+    for (; i + 16 <= bytes; i += 16) {
+        _mm_stream_si128(reinterpret_cast<__m128i*>(dst + i),
+                         _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i)));
+    }
+    _mm_sfence();
+    if (i < bytes) std::memcpy(dst + i, src + i, bytes - i);
+#else
+    std::memcpy(dst, src, bytes);
+#endif
+}
 
 // Supports up to 4K frames: 3840*2160 * 4 (color) + 3840*2160 * 4 (depth) ~= 66 MB per slot.
 // 3 slots = 200 MB virtual shared mapping (Windows commits pages lazily on touch).

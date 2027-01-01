@@ -1,5 +1,6 @@
 #include "encoder.h"
 #include "common/depth_math.h"
+#include "common/win32_utils.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <iterator>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace dr {
@@ -31,7 +33,7 @@ std::wstring VideoEncoder::find_ffmpeg() {
 
 namespace {
 
-constexpr DWORD kWriteTimeoutMs = 2500;
+constexpr DWORD kWriteTimeoutMs = 10000;
 
 std::wstring h264_options(const std::string& h264_codec, uint32_t quality) {
     const uint32_t q = std::clamp<uint32_t>(quality, 1, 100);
@@ -80,23 +82,35 @@ std::wstring depth_output_options(const std::string& codec, uint32_t width, uint
                                settings.depth_mode != DepthMode::Gray8, settings.extra_ffmpeg_flags);
 }
 
-std::wstring ml_color_output_options(const std::string& codec, uint32_t width, uint32_t height, const std::wstring& extra_flags) {
+std::wstring ml_color_output_options(const std::string& codec, uint32_t width, uint32_t height,
+                                     const std::wstring& extra_flags, bool yuv444_input = false) {
     const std::wstring extra = extra_flags.empty() ? L"" : (L" " + extra_flags);
+    std::wstring vf_arg;
+    if (!yuv444_input) {
+        std::wstring vf = L"scale=in_range=full:out_range=full:out_color_matrix=bt709";
+        if ((width | height) & 1u) {
+            vf = L"pad=ceil(iw/2)*2:ceil(ih/2)*2," + vf;
+        }
+        vf_arg = L" -vf \"" + vf + (codec == "h264_nvenc" ? L",format=yuv444p\"" : L"\"");
+    }
+    const std::wstring color_tags = L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc";
     if (codec == "h264_nvenc") {
-        // GPU-side RGB->YUV 4:4:4 High444P ConstQP 12 (~46.5 dB PSNR, ~0.12-0.17 MB/f, 270+ FPS @ 1080p, ~0% CPU).
-        // Fixed 48-frame IDR GOP (-g 48 -bf 0) enables zero-reencode stream-copy slicing in drd_packer.
-        return output_padding(width, height) +
-               L" -c:v h264_nvenc -preset p4 -profile:v high444p -rgb_mode yuv444 -rc constqp -qp 12"
-               L" -g 48 -bf 0 -no-scenecut 1 -forced-idr 1" + extra;
+        // Fallback when libx264 is unavailable. Avoid -rgb_mode yuv444 (forces BT.601 TV range in NVENC VUI);
+        // feed full-range BT.709 yuv444p so NVENC embeds complete pc/bt709/bt709/iec61966-2-1 VUI in SPS.
+        return vf_arg + L" -c:v h264_nvenc -preset p1 -profile:v high444p -rc constqp -qp 12"
+               L" -g 48 -bf 0 -no-scenecut 1 -forced-idr 1" + color_tags + extra;
     }
-    // Software fallback: visually lossless 4:4:4 full-range BT.709 H.264 in MKV with matching 48-frame IDR GOP.
-    std::wstring vf = L"scale=in_range=full:out_range=full:out_color_matrix=bt709";
-    if ((width | height) & 1u) {
-        vf = L"pad=ceil(iw/2)*2:ceil(ih/2)*2," + vf;
-    }
-    return L" -vf \"" + vf + L"\" -c:v libx264 -preset superfast -crf 8 -pix_fmt yuv444p"
+    // Primary ML encoder: CPU libx264 4:4:4 full-range BT.709 (-preset ultrafast -crf 8).
+    // Even resolutions receive preconverted AVX2 yuv444p (zero FFmpeg swscale threads, 25% less pipe traffic).
+    // Cap threads to ~1/4 of logical cores (3..5) so libx264 sustains >140 FPS @ 1080p with zero pipe
+    // stalls under heavy game CPU load while leaving physical cores free on 8-core / 16-thread CPUs.
+    // Embed explicit VUI in the H.264 SPS via -x264-params so muxing and -c:v copy preserve primaries/TRC.
+    const unsigned hw = std::thread::hardware_concurrency();
+    const unsigned threads = std::clamp(hw ? hw / 4u : 4u, 3u, 5u);
+    return vf_arg + L" -c:v libx264 -preset ultrafast -crf 8 -pix_fmt yuv444p"
+           L" -threads " + std::to_wstring(threads) +
            L" -g 48 -keyint_min 48 -sc_threshold 0 -bf 0"
-           L" -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc" + extra;
+           L" -x264-params colorprim=bt709:transfer=iec61966-2-1:colormatrix=bt709:fullrange=on" + color_tags + extra;
 }
 
 std::string json_escape(std::string_view s) {
@@ -118,8 +132,9 @@ std::string json_escape(std::string_view s) {
 }
 
 std::wstring encoder_command(const std::wstring& ffmpeg, bool multi_filter_threads = false) {
+    // Cap swscale to 2 threads in ML mode instead of spawning one filter thread per logical core.
     return L"\"" + ffmpeg + L"\" -nostdin -n -hide_banner -loglevel error" +
-           (multi_filter_threads ? L"" : L" -filter_threads 1");
+           (multi_filter_threads ? L" -filter_threads 2" : L" -filter_threads 1");
 }
 
 std::wstring make_id() {
@@ -172,17 +187,14 @@ bool VideoEncoder::spawn_pipe(const std::wstring& cmdline, PipeProcess& out, DWO
         }
     }
 
-    STARTUPINFOW si{sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    si.hStdInput = read_pipe;
-    si.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
-    si.hStdError = out.stderr_file ? out.stderr_file : GetStdHandle(STD_ERROR_HANDLE);
-
     std::wstring mutable_cmd = cmdline;
     PROCESS_INFORMATION pi{};
-    const BOOL ok = CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, TRUE,
-                                   CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    // libx264 is already capped to <=5 threads; NORMAL priority prevents complete CPU starvation under
+    // 8-core AAA games (which caused pipe timeouts and 2s probe failures at BELOW_NORMAL).
+    const bool ok = spawn_process_with_handles(
+        mutable_cmd, CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
+        read_pipe, GetStdHandle(STD_OUTPUT_HANDLE),
+        out.stderr_file ? out.stderr_file : GetStdHandle(STD_ERROR_HANDLE), pi);
     CloseHandle(read_pipe);
     if (!ok) {
         if (out.stderr_file) CloseHandle(out.stderr_file);
@@ -238,7 +250,8 @@ bool VideoEncoder::prepare(uint32_t width, uint32_t height, const EncoderSetting
     const bool ml_mode = settings.ml_capture || settings.depth_mode == DepthMode::RawFloat32;
     const bool zstd_depth = settings.depth_enabled && settings.depth_mode == DepthMode::RawFloat32;
     const EncoderKey key{ffmpeg, width, height, settings.fps, settings.h264_quality, settings.depth_enabled,
-                         settings.depth_mode, settings.color_is_rgba, settings.software_only, ml_mode, settings.extra_ffmpeg_flags};
+                         settings.depth_mode, settings.color_is_rgba, settings.software_only, settings.prefer_ml_nvenc,
+                         ml_mode, settings.extra_ffmpeg_flags};
     if (key == prepared_key_ && !prepared_codec_.empty()) return true;
 
     prepared_key_ = key;
@@ -251,17 +264,23 @@ bool VideoEncoder::prepare(uint32_t width, uint32_t height, const EncoderSetting
     const wchar_t* depth = settings.depth_mode == DepthMode::Gray8 ? L"gray" : L"rgb0";
     const std::wstring null_output = L" -frames:v 1 -f null -";
     if (ml_mode) {
-        for (const char* candidate : {"h264_nvenc", "libx264"}) {
+        const bool yuv_direct = ((width | height) & 1u) == 0;
+        const wchar_t* ml_in_fmt = yuv_direct ? L"yuv444p" : color;
+        const char* ml_order[2] = {
+            (settings.prefer_ml_nvenc && !settings.software_only) ? "h264_nvenc" : "libx264",
+            (settings.prefer_ml_nvenc && !settings.software_only) ? "libx264" : "h264_nvenc"
+        };
+        for (const char* candidate : ml_order) {
             if (settings.software_only && std::string_view(candidate) == "h264_nvenc") continue;
-            auto probe_cmd = command + input + color;
+            auto probe_cmd = command + input + ml_in_fmt;
             if (settings.depth_enabled && !zstd_depth) probe_cmd += input + depth;
-            probe_cmd += L" -map 0:v" + ml_color_output_options(candidate, width, height, settings.extra_ffmpeg_flags) + null_output;
+            probe_cmd += L" -map 0:v" + ml_color_output_options(candidate, width, height, settings.extra_ffmpeg_flags, yuv_direct) + null_output;
             if (settings.depth_enabled && !zstd_depth) {
                 probe_cmd += L" -map 1:v" + depth_output_options(candidate, width, height, settings) + null_output;
             }
             PipeProcess probe;
             std::wstring ignored;
-            if (spawn_pipe(probe_cmd, probe, 64 * 1024) && finish_process(probe, 2000, ignored)) {
+            if (spawn_pipe(probe_cmd, probe, 64 * 1024) && finish_process(probe, 6000, ignored)) {
                 prepared_codec_ = candidate;
                 return true;
             }
@@ -299,6 +318,8 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
     meta_path_.clear();
     frames_jsonl_path_.clear();
     frames_written_ = 0;
+    pipe_wait_ms_ = 0.0;
+    zstd_wait_ms_ = 0.0;
     if (!prepare(width, height, settings)) return false;
     active_settings_ = settings;
     active_width_ = width;
@@ -306,7 +327,8 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
     meta_depth_src_w_ = width;
     meta_depth_src_h_ = height;
     meta_depth_src_fmt_ = 0;
-    meta_observed_clear_depth_ = std::numeric_limits<float>::quiet_NaN();
+    meta_observed_clear_depth_ = settings.initial_clear_depth;
+    last_post_clear_frac_ = 0.0f;
     prev_frame_qpc_ = 0;
     total_dropped_since_start_ = 0;
     has_depth_ = settings.depth_enabled;
@@ -316,21 +338,33 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
     depth_frame_bytes_ = width * height * (settings.depth_mode == DepthMode::Gray8 ? 1 : 4);
 
     const bool ml_mode = settings.ml_capture || settings.depth_mode == DepthMode::RawFloat32;
-    const auto command = encoder_command(prepared_key_.ffmpeg, ml_mode);
+    preconvert_yuv444_ = ml_mode && ((width | height) & 1u) == 0;
+    if (preconvert_yuv444_) {
+        yuv_buf_.resize(static_cast<size_t>(width) * height * 3);
+    } else {
+        yuv_buf_.clear();
+    }
+    const auto command = encoder_command(prepared_key_.ffmpeg, ml_mode && !preconvert_yuv444_);
     const std::wstring res = std::to_wstring(width) + L"x" + std::to_wstring(height);
     const std::wstring fps = std::to_wstring(settings.fps);
-    const auto raw_input = [&](const wchar_t* format) {
-        return L" -probesize 32 -analyzeduration 0 -f rawvideo -pixel_format " + std::wstring(format) + L" -video_size " + res +
-               L" -framerate " + fps + L" -i pipe:0";
+    const auto raw_input = [&](const wchar_t* format, bool tag_bt709, bool include_matrix) {
+        std::wstring s = L" -probesize 32 -analyzeduration 0 -f rawvideo -pixel_format " + std::wstring(format) +
+                         L" -video_size " + res + L" -framerate " + fps;
+        if (tag_bt709) {
+            if (include_matrix) s += L" -colorspace bt709";
+            s += L" -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc";
+        }
+        return s + L" -i pipe:0";
     };
-    const wchar_t* color_format = settings.color_is_rgba ? L"rgba" : L"bgra";
+    const wchar_t* color_format = preconvert_yuv444_ ? L"yuv444p" : (settings.color_is_rgba ? L"rgba" : L"bgra");
     const wchar_t* depth_format = settings.depth_mode == DepthMode::Gray8 ? L"gray" : L"rgb0";
-    const DWORD color_pipe_bytes = std::clamp<DWORD>(color_frame_bytes_ * 2, 256 * 1024, 16 * 1024 * 1024);
+    const uint32_t pipe_frame_bytes = preconvert_yuv444_ ? static_cast<uint32_t>(yuv_buf_.size()) : color_frame_bytes_;
+    const DWORD color_pipe_bytes = std::clamp<DWORD>(pipe_frame_bytes * 2, 256 * 1024, 16 * 1024 * 1024);
     const DWORD depth_pipe_bytes = std::clamp<DWORD>(depth_frame_bytes_, 256 * 1024, 4 * 1024 * 1024);
     const bool spawn_depth_ffmpeg = has_depth_ && !use_zstd_depth_;
     const auto launch = [&](const std::wstring& color_output, const std::wstring& depth_output) {
-        if (spawn_pipe(command + raw_input(color_format) + color_output, color_proc_, color_pipe_bytes) &&
-            (!spawn_depth_ffmpeg || spawn_pipe(command + raw_input(depth_format) + depth_output, depth_proc_, depth_pipe_bytes))) {
+        if (spawn_pipe(command + raw_input(color_format, ml_mode, preconvert_yuv444_) + color_output, color_proc_, color_pipe_bytes) &&
+            (!spawn_depth_ffmpeg || spawn_pipe(command + raw_input(depth_format, false, false) + depth_output, depth_proc_, depth_pipe_bytes))) {
             running_ = true;
             return true;
         }
@@ -357,7 +391,7 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
 
     if (use_zstd_depth_) {
         depth_path_ = (folder / (id + L"_depth.drd")).wstring();
-        if (!zstd_depth_.open(depth_path_, width, height)) {
+        if (!zstd_depth_.open(depth_path_, width, height, 1, settings.initial_clear_depth)) {
             error_ = L"Could not open lossless Zstd depth file.";
             std::filesystem::remove_all(staging_folder_, ec);
             return false;
@@ -382,7 +416,7 @@ bool VideoEncoder::start(uint32_t width, uint32_t height, const EncoderSettings&
     }
 
     const auto color_options = ml_mode
-        ? ml_color_output_options(prepared_codec_, width, height, settings.extra_ffmpeg_flags)
+        ? ml_color_output_options(prepared_codec_, width, height, settings.extra_ffmpeg_flags, preconvert_yuv444_)
         : h264_output_options(prepared_codec_, width, height, settings.h264_quality, true, settings.extra_ffmpeg_flags);
     if (launch(color_options + L" \"" + color_path_ + L"\"",
                spawn_depth_ffmpeg ? (depth_output_options(prepared_codec_, width, height, settings) + L" \"" + depth_path_ + L"\"") : L"")) {
@@ -476,7 +510,14 @@ bool VideoEncoder::write_frame(const uint8_t* color, uint32_t color_bytes, const
         error_ = L"An incomplete frame pair reached the encoder.";
         return false;
     }
-    if (!write_pipes(color, color_bytes, depth, depth_bytes)) return false;
+    const uint8_t* color_out = color;
+    uint32_t color_out_bytes = color_bytes;
+    if (preconvert_yuv444_) {
+        convert_rgbx_to_yuv444p_bt709_full(color, yuv_buf_.data(), active_width_, active_height_, active_settings_.color_is_rgba);
+        color_out = yuv_buf_.data();
+        color_out_bytes = static_cast<uint32_t>(yuv_buf_.size());
+    }
+    if (!write_pipes(color_out, color_out_bytes, depth, depth_bytes)) return false;
     if (use_zstd_depth_) {
         if (!zstd_depth_.write_frame(depth, depth_bytes, frames_written_, 0)) {
             error_ = L"Writing the lossless Zstd depth frame failed.";
@@ -488,26 +529,41 @@ bool VideoEncoder::write_frame(const uint8_t* color, uint32_t color_bytes, const
 }
 
 bool VideoEncoder::write_frame_with_meta(const FrameHeader& hdr, const uint8_t* color,
-                                         const uint8_t* depth, uint32_t dropped_since_prev) {
+                                         const uint8_t* depth, uint32_t dropped_since_prev,
+                                         std::shared_ptr<const void> depth_owner) {
     if (!running_ || hdr.color_bytes != color_frame_bytes_ ||
         (has_depth_ && (!depth || hdr.depth_bytes != depth_frame_bytes_))) {
         error_ = L"An incomplete frame pair reached the encoder.";
         return false;
     }
     const uint64_t seq = frames_written_;
-    if (!write_pipes(color, hdr.color_bytes, depth, hdr.depth_bytes)) return false;
+    const double inv_ms = (hdr.qpc_freq > 0) ? (1000.0 / static_cast<double>(hdr.qpc_freq)) : 0.0;
+    const int64_t t0 = qpc_now();
+    const uint8_t* color_out = color;
+    uint32_t color_out_bytes = hdr.color_bytes;
+    if (preconvert_yuv444_) {
+        convert_rgbx_to_yuv444p_bt709_full(color, yuv_buf_.data(), active_width_, active_height_, active_settings_.color_is_rgba);
+        color_out = yuv_buf_.data();
+        color_out_bytes = static_cast<uint32_t>(yuv_buf_.size());
+    }
+    if (!write_pipes(color_out, color_out_bytes, depth, hdr.depth_bytes)) return false;
+    const int64_t t1 = qpc_now();
+    pipe_wait_ms_ += static_cast<double>(t1 - t0) * inv_ms;
     if (use_zstd_depth_) {
-        if (!zstd_depth_.write_frame(depth, hdr.depth_bytes, hdr.capture_frame_index, hdr.qpc_timestamp)) {
+        if (!zstd_depth_.write_frame(depth, hdr.depth_bytes, hdr.capture_frame_index, hdr.qpc_timestamp, std::move(depth_owner))) {
             error_ = L"Writing the lossless Zstd depth frame failed.";
             return false;
         }
+        zstd_wait_ms_ += static_cast<double>(qpc_now() - t1) * inv_ms;
     }
     ++frames_written_;
 
     if (hdr.depth_src_width) meta_depth_src_w_ = hdr.depth_src_width;
     if (hdr.depth_src_height) meta_depth_src_h_ = hdr.depth_src_height;
     if (hdr.depth_src_format) meta_depth_src_fmt_ = hdr.depth_src_format;
-    if (std::isfinite(hdr.clear_depth_value)) meta_observed_clear_depth_ = hdr.clear_depth_value;
+    if (std::isfinite(hdr.clear_depth_value) && (!use_zstd_depth_ || !zstd_depth_.is_log16())) {
+        meta_observed_clear_depth_ = hdr.clear_depth_value;
+    }
     total_dropped_since_start_ += dropped_since_prev;
 
     if (write_sidecar_ && frames_jsonl_.is_open()) {
@@ -520,6 +576,7 @@ bool VideoEncoder::write_frame_with_meta(const FrameHeader& hdr, const uint8_t* 
             stats = compute_depth_stats(reinterpret_cast<const float*>(depth),
                                         static_cast<size_t>(active_width_) * active_height_,
                                         hdr.clear_depth_value);
+            last_post_clear_frac_ = stats.post_clear_frac;
         }
         char line[512]{};
         const int n = std::snprintf(
@@ -549,7 +606,7 @@ bool VideoEncoder::stop(bool complete, const std::wstring& reason) {
     color_proc_.write_pipe = nullptr;
     depth_proc_.write_pipe = nullptr;
     std::wstring color_error, depth_error;
-    const ULONGLONG deadline = GetTickCount64() + (complete ? 5000 : 1500);
+    const ULONGLONG deadline = GetTickCount64() + (complete ? 15000 : 3000);
     const auto remaining = [deadline] {
         const auto now = GetTickCount64();
         return now < deadline ? static_cast<DWORD>(deadline - now) : 0;
@@ -572,7 +629,8 @@ bool VideoEncoder::stop(bool complete, const std::wstring& reason) {
             } else {
                 std::snprintf(clear_buf, sizeof(clear_buf), "null");
             }
-            const char* depth_enc = use_zstd_depth_ ? "drd1_f32_byteshuffle_zstd"
+            const char* depth_enc = use_zstd_depth_
+                ? (zstd_depth_.is_log16() ? "drd1_log16_u16_byteshuffle_zstd" : "drd1_f32_byteshuffle_zstd")
                 : (active_settings_.depth_mode == DepthMode::Rgb24Lossless ? "utvideo_rgb24"
                 : (active_settings_.depth_mode == DepthMode::ColorPhase ? "h264_color_phase" : "h264_gray8"));
             const char* color_enc = (prepared_codec_ == "h264_nvenc")
@@ -610,7 +668,7 @@ bool VideoEncoder::stop(bool complete, const std::wstring& reason) {
     const bool success = complete && frames_written_ && color_ok && depth_ok && sidecar_ok && color_exists && depth_exists;
     if (!success) prepared_codec_.clear();
     ec.clear();
-    if (success) std::filesystem::rename(staging_folder_, final_folder_, ec);
+    if (success) rename_with_retry(staging_folder_, final_folder_, ec);
     last_folder_ = success && !ec ? final_folder_ : staging_folder_;
     color_path_ = (std::filesystem::path(last_folder_) / std::filesystem::path(color_path_).filename()).wstring();
     if (has_depth_) depth_path_ = (std::filesystem::path(last_folder_) / std::filesystem::path(depth_path_).filename()).wstring();
@@ -618,7 +676,7 @@ bool VideoEncoder::stop(bool complete, const std::wstring& reason) {
         meta_path_ = (std::filesystem::path(last_folder_) / L"clip_meta.json").wstring();
         frames_jsonl_path_ = (std::filesystem::path(last_folder_) / L"frames.jsonl").wstring();
     }
-    if (ec) error_ = L"Could not finalize the output folder.";
+    if (ec) error_ = L"Could not finalize the output folder (err=" + std::to_wstring(ec.value()) + L").";
     if (!success && error_.empty()) error_ = L"The recordings could not be finalized.";
     return success && !ec;
 }

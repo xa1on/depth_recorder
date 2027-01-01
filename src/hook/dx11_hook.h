@@ -44,5 +44,6 @@ bool install_dxgi_swapchain_hooks(void** swap_vt, bool has_swapchain1);
 bool dxgi_swapchain_hooks_installed();
 bool install_dx11_hooks();
 void remove_dx11_hooks();
+bool dx11_cleanup_finished();
 
 } // namespace dr

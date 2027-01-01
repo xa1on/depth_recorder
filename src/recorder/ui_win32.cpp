@@ -66,6 +66,8 @@ enum ControlId : int {
     IDC_CHK_AUTODELETE_RAW = 149,
     IDC_CHK_FLIP_Y = 150,
     IDC_CHK_AUTO_ALL_PASSES = 151,
+    IDC_BTN_CANCEL_PACK = 152,
+    IDC_CHK_ML_NVENC = 153,
 };
 
 constexpr int kHotkeyRecordId = 1;
@@ -519,6 +521,7 @@ void sync_ui_to_config(UiContext* ctx) {
     const bool dev_mode = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_DEV_MODE) == BST_CHECKED;
     const bool auto_pack = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTOPACK) == BST_CHECKED;
     const bool auto_del = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTODELETE_RAW) == BST_CHECKED;
+    const bool ml_nvenc = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_ML_NVENC) == BST_CHECKED;
     const bool auto_all_passes = IsDlgButtonChecked(ctx->hwnd, IDC_CHK_AUTO_ALL_PASSES) == BST_CHECKED;
     wchar_t fpsbuf[16]{};
     GetWindowTextW(GetDlgItem(ctx->hwnd, IDC_RECFPS_COMBO), fpsbuf, 16);
@@ -535,12 +538,13 @@ void sync_ui_to_config(UiContext* ctx) {
         old_fps = ctx->app->recording_fps;
         if (dir_buf[0]) ctx->app->output_dir = dir_buf;
         if (shards_buf[0]) ctx->app->shards_dir = shards_buf;
-        extra_changed = (ctx->app->extra_ffmpeg_flags != ff_buf);
+        extra_changed = (ctx->app->extra_ffmpeg_flags != ff_buf) || (ctx->app->prefer_ml_nvenc != ml_nvenc);
         ctx->app->extra_ffmpeg_flags = ff_buf;
         ctx->app->drop_dead_frames = drop_dead;
         ctx->app->dev_mode = dev_mode;
         ctx->app->auto_pack_ml = auto_pack;
         ctx->app->auto_delete_raw_clip = auto_del;
+        ctx->app->prefer_ml_nvenc = ml_nvenc;
         ctx->app->auto_config_all_passes = auto_all_passes;
         if (new_fps) ctx->app->recording_fps = new_fps;
     }
@@ -739,17 +743,25 @@ void update_status(UiContext* ctx) {
     EnableWindow(GetDlgItem(ctx->hwnd, IDC_BTN_BROWSE_SHARDS), !active && dev_on);
     EnableWindow(GetDlgItem(ctx->hwnd, IDC_CHK_AUTOPACK), !active && dev_on);
     EnableWindow(GetDlgItem(ctx->hwnd, IDC_CHK_AUTODELETE_RAW), !active && autopack_on);
+    EnableWindow(GetDlgItem(ctx->hwnd, IDC_CHK_ML_NVENC), !active && dev_on);
 
     {
         int pct = 0;
+        bool pack_busy = false;
         std::wstring pack_status;
         {
             std::lock_guard plock(app.autopack.mutex);
             pct = app.autopack.progress_pct;
+            pack_busy = app.autopack.packing || !app.autopack.queue.empty();
             pack_status = app.autopack.status_text;
+            if (app.autopack.paused_for_recording && pack_busy) {
+                pack_status = L"Paused (recording) \u2014 " + pack_status;
+            }
         }
+        EnableWindow(GetDlgItem(ctx->hwnd, IDC_BTN_CANCEL_PACK), pack_busy);
         if (pct != ctx->last_pack_pct) {
             ctx->last_pack_pct = pct;
+            SendMessageW(GetDlgItem(ctx->hwnd, IDC_PRG_AUTOPACK), PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             SendMessageW(GetDlgItem(ctx->hwnd, IDC_PRG_AUTOPACK), PBM_SETPOS, static_cast<WPARAM>(pct), 0);
         }
         if (pack_status != ctx->last_pack_status) {
@@ -850,11 +862,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 std::error_code ec;
                 const bool has_ffmpeg = !VideoEncoder::find_ffmpeg().empty();
                 const bool has_packer = std::filesystem::is_regular_file(exe_dir / L"drd_packer.exe", ec);
-                ctx->app->log.write("UI", "Config: dev=%d mode=%ld fps=%u depth=%ld qual=%u%% drop_dead=%d autopack=%d autodel=%d",
+                ctx->app->log.write("UI", "Config: dev=%d mode=%ld fps=%u depth=%ld qual=%u%% drop_dead=%d autopack=%d autodel=%d ml_nvenc=%d",
                                     ctx->app->dev_mode ? 1 : 0, cfg ? cfg->depth_mode : 0L, ctx->app->recording_fps,
                                     cfg ? cfg->depth_enabled : 1L, ctx->app->h264_quality.load(),
                                     ctx->app->drop_dead_frames ? 1 : 0, ctx->app->auto_pack_ml ? 1 : 0,
-                                    ctx->app->auto_delete_raw_clip ? 1 : 0);
+                                    ctx->app->auto_delete_raw_clip ? 1 : 0, ctx->app->prefer_ml_nvenc ? 1 : 0);
                 ctx->app->log.write("UI", "Tools: ffmpeg=%s drd_packer=%s vk_implicit_layer=%d",
                                     has_ffmpeg ? "ok" : "MISSING", has_packer ? "ok" : "missing",
                                     is_vulkan_implicit_layer_registered() ? 1 : 0);
@@ -1001,14 +1013,18 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             HWND c_ap = dev(L"BUTTON", L"Auto-pack ML clips after recording", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 88, 280, 22, IDC_CHK_AUTOPACK);
             SendMessageW(c_ap, BM_SETCHECK, ctx->app->auto_pack_ml ? BST_CHECKED : BST_UNCHECKED, 0);
-            HWND prg = dev(PROGRESS_CLASSW, L"", PBS_SMOOTH, 14, 116, 600, 20, IDC_PRG_AUTOPACK);
+            HWND prg = dev(PROGRESS_CLASSW, L"", PBS_SMOOTH, 14, 116, 518, 20, IDC_PRG_AUTOPACK);
             SendMessageW(prg, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
             SendMessageW(prg, PBM_SETPOS, 0, 0);
+            dev(L"BUTTON", L"Cancel", 0, 538, 114, 76, 24, IDC_BTN_CANCEL_PACK);
             dev(L"STATIC", L"Idle", 0, 14, 140, 600, 20, IDC_LBL_PACK_STATUS);
 
             HWND c_del = dev(L"BUTTON", L"Auto-delete raw clip folder once packing completes", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 174, 360, 22, IDC_CHK_AUTODELETE_RAW);
             SendMessageW(c_del, BM_SETCHECK, ctx->app->auto_delete_raw_clip ? BST_CHECKED : BST_UNCHECKED, 0);
-            dev(L"STATIC", L"Deletes raw clip only after drd_packer exits cleanly with >= 1 valid micro-clip.", 0, 34, 198, 575, 20, 0);
+            dev(L"STATIC", L"Deletes raw clip only after drd_packer exits cleanly with >= 1 valid micro-clip.", 0, 34, 196, 575, 18, 0);
+
+            HWND c_nvenc = dev(L"BUTTON", L"Prefer GPU NVENC for ML (0% CPU; use for CPU-bound games, off for 100%-GPU games)", BS_AUTOCHECKBOX | WS_TABSTOP, 14, 220, 595, 22, IDC_CHK_ML_NVENC);
+            SendMessageW(c_nvenc, BM_SETCHECK, ctx->app->prefer_ml_nvenc ? BST_CHECKED : BST_UNCHECKED, 0);
 
             // --- Log Tab ---
             auto log_ctrl = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int x, int y, int w, int h, int id) {
@@ -1036,7 +1052,11 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             switch_tab(ctx, 0);
             populate_processes(ctx);
-            RegisterHotKey(hwnd, kHotkeyRecordId, ctx->app->hotkey_record_mod, ctx->app->hotkey_record_vk);
+            if (!RegisterHotKey(hwnd, kHotkeyRecordId, ctx->app->hotkey_record_mod, ctx->app->hotkey_record_vk)) {
+                ctx->app->log.write("WARN", "Failed to register global record hotkey (vk=0x%X mod=0x%X err=%lu — another app may own it)",
+                                    ctx->app->hotkey_record_vk, ctx->app->hotkey_record_mod,
+                                    static_cast<unsigned long>(GetLastError()));
+            }
             SetTimer(hwnd, kTimerId, 200, nullptr);
             return 0;
         }
@@ -1221,11 +1241,18 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     UnregisterHotKey(hwnd, kHotkeyRecordId);
                     ctx->app->hotkey_record_vk = LOBYTE(LOWORD(r_hk));
                     ctx->app->hotkey_record_mod = hk_mods_to_win32(HIBYTE(LOWORD(r_hk)));
-                    RegisterHotKey(hwnd, kHotkeyRecordId, ctx->app->hotkey_record_mod, ctx->app->hotkey_record_vk);
+                    if (!RegisterHotKey(hwnd, kHotkeyRecordId, ctx->app->hotkey_record_mod, ctx->app->hotkey_record_vk)) {
+                        ctx->app->log.write("WARN", "Failed to register global record hotkey (vk=0x%X mod=0x%X err=%lu — another app may own it)",
+                                            ctx->app->hotkey_record_vk, ctx->app->hotkey_record_mod,
+                                            static_cast<unsigned long>(GetLastError()));
+                    }
                 }
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
             } else if (id == IDC_BTN_AUTOCONFIG) {
                 run_auto_config(ctx, true, true);
+            } else if (id == IDC_BTN_CANCEL_PACK) {
+                cancel_autopack(*ctx->app);
+                update_status(ctx);
             } else if ((id == IDC_EDIT_ZNEAR || id == IDC_EDIT_ZFAR) && code == EN_KILLFOCUS) {
                 sync_ui_to_config(ctx);
                 if (auto* cfg = ctx->app->config_view.get()) {
@@ -1247,15 +1274,16 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                        ((id == IDC_MODE_COMBO || id == IDC_CORNER_COMBO) && code == CBN_SELCHANGE) ||
                        id == IDC_CHK_DEPTH || id == IDC_CHK_LINEAR ||
                        id == IDC_CHK_REVZ || id == IDC_CHK_FLIP_Y || id == IDC_CHK_AUTO_ALL_PASSES || id == IDC_CHK_OVERLAY || id == IDC_CHK_PREVIEW || id == IDC_CHK_DROP_DEAD ||
-                       id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW) {
+                       id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW || id == IDC_CHK_ML_NVENC) {
                 sync_ui_to_config(ctx);
                 save_settings_ini(*ctx->app, ctx->app->config_view.get());
                 update_status(ctx);
-                if (id == IDC_MODE_COMBO || id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW || id == IDC_CHK_DEPTH) {
+                if (id == IDC_MODE_COMBO || id == IDC_CHK_AUTOPACK || id == IDC_CHK_AUTODELETE_RAW || id == IDC_CHK_ML_NVENC || id == IDC_CHK_DEPTH) {
                     auto* cfg = ctx->app->config_view.get();
-                    ctx->app->log.write("UI", "Settings updated: mode=%ld depth=%ld autopack=%d autodel=%d",
+                    ctx->app->log.write("UI", "Settings updated: mode=%ld depth=%ld autopack=%d autodel=%d ml_nvenc=%d",
                                         cfg ? cfg->depth_mode : 0L, cfg ? cfg->depth_enabled : 1L,
-                                        ctx->app->auto_pack_ml ? 1 : 0, ctx->app->auto_delete_raw_clip ? 1 : 0);
+                                        ctx->app->auto_pack_ml ? 1 : 0, ctx->app->auto_delete_raw_clip ? 1 : 0,
+                                        ctx->app->prefer_ml_nvenc ? 1 : 0);
                 }
             } else if (id == IDC_CHK_VK_LAYER) {
                 const bool want = IsDlgButtonChecked(hwnd, IDC_CHK_VK_LAYER) == BST_CHECKED;

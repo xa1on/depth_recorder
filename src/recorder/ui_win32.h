@@ -35,10 +35,19 @@ struct AutoPackState {
     std::condition_variable cv;
     std::deque<std::pair<std::wstring, bool>> queue; // (clip_folder, delete_raw_on_success)
     bool stop = false;
+    bool cancel_requested = false;
     bool packing = false;
+    bool paused_for_recording = false;
     int progress_pct = 0; // 0..100
     std::wstring status_text = L"Idle";
     HANDLE active_process = nullptr;
+    HANDLE active_job = nullptr;
+    HANDLE resume_event = nullptr; // manual-reset event: signaled = run, reset = pause while recording
+    std::wstring resume_event_name;
+
+    ~AutoPackState() {
+        if (resume_event) CloseHandle(resume_event);
+    }
 };
 
 struct RecorderAppState {
@@ -56,6 +65,7 @@ struct RecorderAppState {
     bool dev_mode = false;
     bool auto_pack_ml = false;
     bool auto_delete_raw_clip = false;
+    bool prefer_ml_nvenc = false;
     bool auto_config_all_passes = false;
     std::string game_name_override;
     std::atomic<uint32_t> h264_quality{85};
@@ -97,6 +107,7 @@ struct RecorderAppState {
 
 bool start_recording(RecorderAppState& app, bool require_ready = true);
 void stop_recording(RecorderAppState& app);
+void cancel_autopack(RecorderAppState& app);
 
 int run_win32_ui(HINSTANCE hInstance, RecorderAppState& app);
 

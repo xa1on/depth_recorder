@@ -118,7 +118,7 @@ public:
         const size_t bytes = payload_size(header);
         // Keep the oldest queued frames when the encoder falls behind. Dropping
         // them would leave the writer trying to fill ticks older than every pair.
-        if (frames_.size() >= 32 || queued_bytes_ + bytes > 384u * 1024u * 1024u) return {};
+        if (frames_.size() >= 40 || queued_bytes_ + bytes > 512u * 1024u * 1024u) return {};
         for (auto& frame : pool_) {
             if (frame.use_count() == 1) return frame;
         }

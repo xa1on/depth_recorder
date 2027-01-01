@@ -63,13 +63,24 @@ DWORD WINAPI init_thread(LPVOID) {
                 }
             }
         }
+        // Also unload if depth_recorder.exe exited abnormally (crash/kill) without incrementing unload_seq.
+        if (!should_unload && has_start_unload) {
+            HANDLE inst = OpenMutexW(SYNCHRONIZE, FALSE, LR"(Local\DepthRecorderInstance)");
+            if (inst) {
+                CloseHandle(inst);
+            } else if (GetLastError() == ERROR_FILE_NOT_FOUND) {
+                should_unload = true;
+            }
+        }
 
         if (should_unload) {
             dr::unload_requested().store(true, std::memory_order_release);
 
-            // Allow OpenGL render thread a brief window to delete GL resources on its own context.
-            if (gl_installed) {
-                for (int i = 0; i < 15 && !dr::gl_cleanup_finished(); ++i) {
+            // Allow OpenGL/DX11 render threads a brief window to release resources on their own thread
+            // (required for GL contexts and D3D11_CREATE_DEVICE_SINGLETHREADED devices).
+            if (gl_installed || dx11_installed) {
+                for (int i = 0; i < 15 && ((gl_installed && !dr::gl_cleanup_finished()) ||
+                                           (dx11_installed && !dr::dx11_cleanup_finished())); ++i) {
                     Sleep(10);
                 }
             }
@@ -81,21 +92,19 @@ DWORD WINAPI init_thread(LPVOID) {
                 MH_DisableHook(MH_ALL_HOOKS);
             }
 
-            // Close IPC handles immediately so the recorder sees detach cleanly even if a game thread
-            // is temporarily blocked inside oPresent/oWglSwapBuffers (e.g. VSync or minimized window).
-            {
-                std::lock_guard lock(dr::ipc_mutex());
-                dr::g_ipc_ring.close();
-                dr::g_config_view.close();
-            }
-
-            // Never unmap the DLL while any thread is still inside a detour. Wait until fully quiesced,
+            // Never unmap IPC or the DLL while any thread is still inside a detour. Wait until fully quiesced,
             // waking periodically so process termination exits promptly.
             while (!g_detaching.load(std::memory_order_acquire) &&
                    dr::active_detour_count() > 0) {
                 Sleep(10);
             }
             if (g_detaching.load(std::memory_order_acquire)) return 0;
+
+            {
+                std::lock_guard lock(dr::ipc_mutex());
+                dr::g_ipc_ring.close();
+                dr::g_config_view.close();
+            }
 
             if (dx12_installed) dr::remove_dx12_hooks();
             if (dx11_installed) dr::remove_dx11_hooks();

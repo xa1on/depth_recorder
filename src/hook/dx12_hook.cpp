@@ -83,18 +83,33 @@ struct PendingBarrier {
     bool is_depth_write = false;
 };
 
+struct PendingDepthOp {
+    uintptr_t key = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t count = 0; // 0 = bind-only or clear; >0 = draw count
+    bool is_clear = false;
+    bool snapped = false;
+    DepthRegion region{};
+    float clear_depth = std::numeric_limits<float>::quiet_NaN();
+};
+
 // Lock order: g_mutex -> g_track_mutex (never reverse).
 // All tracking maps below and g_dx12.heuristic are guarded exclusively by g_track_mutex.
 std::recursive_mutex g_mutex;
 std::mutex g_track_mutex;
 std::atomic<uint32_t> g_atomic_width{0};
 std::atomic<uint32_t> g_atomic_height{0};
-std::unordered_map<SIZE_T, DsvEntry> g_dsv_map;
-std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES> g_res_state;
-std::unordered_map<uintptr_t, ComPtr<ID3D12Resource>> g_known_depth_res;
-std::unordered_map<ID3D12CommandList*, std::vector<PendingBarrier>> g_cmdlist_barriers;
-std::unordered_map<ID3D12GraphicsCommandList*, DepthRegion> g_cmdlist_viewports;
-std::unordered_map<ID3D12GraphicsCommandList*, BoundDepthInfo> g_cmdlist_bound_depth;
+// Intentionally heap-allocated so CRT static destructors never call ComPtr::Release()
+// into torn-down D3D12/driver heaps during ExitProcess (LdrShutdownProcess).
+// Explicit detach still releases every ComPtr cleanly in remove_dx12_hooks().
+auto& g_dsv_map = *new std::unordered_map<SIZE_T, DsvEntry>();
+auto& g_res_state = *new std::unordered_map<ID3D12Resource*, D3D12_RESOURCE_STATES>();
+auto& g_known_depth_res = *new std::unordered_map<uintptr_t, ComPtr<ID3D12Resource>>();
+auto& g_cmdlist_barriers = *new std::unordered_map<ID3D12CommandList*, std::vector<PendingBarrier>>();
+auto& g_cmdlist_depth_ops = *new std::unordered_map<ID3D12CommandList*, std::vector<PendingDepthOp>>();
+auto& g_cmdlist_viewports = *new std::unordered_map<ID3D12GraphicsCommandList*, DepthRegion>();
+auto& g_cmdlist_bound_depth = *new std::unordered_map<ID3D12GraphicsCommandList*, BoundDepthInfo>();
 
 struct Dx12State {
     IDXGISwapChain* owner = nullptr;
@@ -176,7 +191,7 @@ struct Dx12State {
     DepthHeuristic heuristic;
 };
 
-Dx12State g_dx12;
+Dx12State& g_dx12 = *new Dx12State();
 
 void wait_fence_value(uint64_t val) {
     if (!g_dx12.fence || !g_dx12.fence_event || val == 0) return;
@@ -493,14 +508,14 @@ bool copy_readback_tight_to(ID3D12Resource* buf, uint32_t w, uint32_t h, uint32_
     const uint32_t row_bytes = w * bpp;
     const size_t total = static_cast<size_t>(row_bytes) * h;
     if (!unpack_hdr && row_pitch == row_bytes) {
-        std::memcpy(dst, mapped, total);
+        memcpy_streaming(dst, static_cast<const uint8_t*>(mapped), total);
     } else {
         const auto* src = static_cast<const uint8_t*>(mapped);
         for (uint32_t y = 0; y < h; ++y) {
             if (unpack_hdr) unpack_r10g10b10a2_to_bgra(src + static_cast<size_t>(y) * row_pitch,
                                                       dst + static_cast<size_t>(y) * row_bytes, w, false);
-            else std::memcpy(dst + static_cast<size_t>(y) * row_bytes,
-                             src + static_cast<size_t>(y) * row_pitch, row_bytes);
+            else memcpy_streaming(dst + static_cast<size_t>(y) * row_bytes,
+                                  src + static_cast<size_t>(y) * row_pitch, row_bytes);
         }
     }
     D3D12_RANGE empty{0, 0};
@@ -546,6 +561,8 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
     const bool has_cand = select_depth_candidate(ranked, cfg, g_dx12.depth_sel, cand);
 
     if (want_depth && has_cand && g_dx12.cs_pso) {
+        g_dx12.observed_clear_depth = cand.last_clear_depth;
+        write_observed_clear_depth(cfg, cand.last_clear_depth);
         ComPtr<ID3D12Resource> src_tex_ref;
         {
             std::lock_guard tlock(g_track_mutex);
@@ -555,9 +572,11 @@ void record_capture_commands(ID3D12GraphicsCommandList* cl, ID3D12Resource* back
         ID3D12Resource* src_tex = src_tex_ref.Get();
         bool using_snap = false;
         bool prefer_snap = false;
-        if (g_dx12.clear_snap_valid_this_frame && g_dx12.clear_snap_key == cand.key && g_dx12.clear_snap_tex) {
+        {
             std::lock_guard tlock(g_track_mutex);
-            prefer_snap = g_dx12.heuristic.prefer_clear_snap(cand.key);
+            if (g_dx12.clear_snap_valid_this_frame && g_dx12.clear_snap_key == cand.key && g_dx12.clear_snap_tex) {
+                prefer_snap = g_dx12.heuristic.prefer_clear_snap(cand.key);
+            }
         }
         if (prefer_snap) {
             src_tex = g_dx12.clear_snap_tex.Get();
@@ -940,6 +959,28 @@ void STDMETHODCALLTYPE hkExecuteCommandLists(ID3D12CommandQueue* queue, UINT num
                     }
                     it->second.clear();
                 }
+                auto dit = g_cmdlist_depth_ops.find(lists[i]);
+                if (dit != g_cmdlist_depth_ops.end()) {
+                    for (const auto& op : dit->second) {
+                        if (op.is_clear) {
+                            if (op.snapped && g_dx12.heuristic.should_snapshot_before_clear(op.key, 1)) {
+                                g_dx12.clear_snap_key = op.key;
+                                g_dx12.clear_snap_valid_this_frame = true;
+                            }
+                            g_dx12.heuristic.record_clear(op.key, op.width, op.height, sw, sh, op.clear_depth);
+                        } else {
+                            if (op.count > 0) {
+                                g_dx12.heuristic.record_draws(op.key, op.count, op.width, op.height, sw, sh);
+                            } else {
+                                g_dx12.heuristic.record_bind(op.key, op.width, op.height, sw, sh);
+                            }
+                            if (op.region.width > 0.0f && op.region.height > 0.0f) {
+                                g_dx12.heuristic.set_region(op.key, op.region);
+                            }
+                        }
+                    }
+                    dit->second.clear();
+                }
             }
         }
     }
@@ -1023,20 +1064,37 @@ void STDMETHODCALLTYPE hkResourceBarrier(ID3D12GraphicsCommandList* cmd, UINT nu
     oResourceBarrier(cmd, num_barriers, barriers);
 }
 
+void append_cmd_depth_op_locked(ID3D12GraphicsCommandList* cmd, uintptr_t key, uint32_t w, uint32_t h,
+                                uint32_t count, const DepthRegion* region) {
+    if (!cmd || !key) return;
+    auto& ops = g_cmdlist_depth_ops[cmd];
+    if (!ops.empty() && !ops.back().is_clear && ops.back().key == key) {
+        ops.back().width = w;
+        ops.back().height = h;
+        ops.back().count += count;
+        if (region && region->width > 0.0f && region->height > 0.0f) ops.back().region = *region;
+        return;
+    }
+    PendingDepthOp op{key, w, h, count, false, false, {}};
+    if (region && region->width > 0.0f && region->height > 0.0f) op.region = *region;
+    ops.push_back(op);
+}
+
 void flush_tl_draws_locked() {
     if (g_tl_draw_count == 0 || !g_tl_draw_cmd) {
         g_tl_draw_count = 0;
         return;
     }
     const uint32_t sw = g_atomic_width.load(std::memory_order_acquire);
-    const uint32_t sh = g_atomic_height.load(std::memory_order_acquire);
     const uint32_t count = g_tl_draw_count;
     ID3D12GraphicsCommandList* cmd = g_tl_draw_cmd;
     g_tl_draw_count = 0;
     if (sw > 0) {
         auto it = g_cmdlist_bound_depth.find(cmd);
         if (it != g_cmdlist_bound_depth.end() && it->second.key) {
-            g_dx12.heuristic.record_draws(it->second.key, count, it->second.width, it->second.height, sw, sh);
+            const DepthRegion* vp = nullptr;
+            if (auto it_vp = g_cmdlist_viewports.find(cmd); it_vp != g_cmdlist_viewports.end()) vp = &it_vp->second;
+            append_cmd_depth_op_locked(cmd, it->second.key, it->second.width, it->second.height, count, vp);
         }
     }
 }
@@ -1094,7 +1152,11 @@ void STDMETHODCALLTYPE hkRSSetViewports(ID3D12GraphicsCommandList* cmd, UINT cou
         g_cmdlist_viewports[cmd] = region;
         auto it_d = g_cmdlist_bound_depth.find(cmd);
         if (it_d != g_cmdlist_bound_depth.end() && it_d->second.key) {
-            g_dx12.heuristic.set_region(it_d->second.key, region);
+            auto it_ops = g_cmdlist_depth_ops.find(cmd);
+            if (it_ops != g_cmdlist_depth_ops.end() && !it_ops->second.empty() &&
+                !it_ops->second.back().is_clear && it_ops->second.back().key == it_d->second.key) {
+                it_ops->second.back().region = region;
+            }
         }
     }
     oRSSetViewports(cmd, count, viewports);
@@ -1115,9 +1177,9 @@ void STDMETHODCALLTYPE hkOMSetRenderTargets(ID3D12GraphicsCommandList* cmd, UINT
                 const auto rd = it->second.resource->GetDesc();
                 const uintptr_t key = reinterpret_cast<uintptr_t>(it->second.resource.Get());
                 g_cmdlist_bound_depth[cmd] = {key, static_cast<uint32_t>(rd.Width), rd.Height};
-                g_dx12.heuristic.record_bind(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
-                auto it_vp = g_cmdlist_viewports.find(cmd);
-                if (it_vp != g_cmdlist_viewports.end()) g_dx12.heuristic.set_region(key, it_vp->second);
+                const DepthRegion* vp = nullptr;
+                if (auto it_vp = g_cmdlist_viewports.find(cmd); it_vp != g_cmdlist_viewports.end()) vp = &it_vp->second;
+                append_cmd_depth_op_locked(cmd, key, static_cast<uint32_t>(rd.Width), rd.Height, 0, vp);
             }
         } else if (cmd) {
             std::lock_guard lock(g_track_mutex);
@@ -1137,35 +1199,45 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
     if (!g_in_dx12_internal && !unload_requested().load(std::memory_order_acquire) && (flags & D3D12_CLEAR_FLAG_DEPTH) && dsv.ptr && sw > 0) {
         std::lock_guard lock(g_mutex);
         ComPtr<ID3D12Resource> res_ref;
-        std::vector<DepthCandidate> ranked;
         bool should_snap = false;
         uint64_t target_key = 0;
+        uint32_t res_w = 0, res_h = 0;
         {
             std::lock_guard tlock(g_track_mutex);
             flush_tl_draws_locked();
             auto it = g_dsv_map.find(dsv.ptr);
             if (it != g_dsv_map.end() && it->second.resource) {
                 res_ref = it->second.resource;
-                ranked = g_dx12.heuristic.ranked_candidates();
-                const uintptr_t key = reinterpret_cast<uintptr_t>(res_ref.Get());
-                target_key = active_depth_key_for_clear(ranked, g_dx12.depth_sel);
-                if (target_key == key) {
-                    should_snap = g_dx12.heuristic.should_snapshot_before_clear(key, 1);
-                }
                 const auto rd = res_ref->GetDesc();
-                g_dx12.heuristic.record_clear(key, static_cast<uint32_t>(rd.Width), rd.Height, sw, sh);
+                res_w = static_cast<uint32_t>(rd.Width);
+                res_h = rd.Height;
+                const uintptr_t key = reinterpret_cast<uintptr_t>(res_ref.Get());
+                const auto ranked = g_dx12.heuristic.ranked_candidates();
+                target_key = active_depth_key_for_clear(ranked, g_dx12.depth_sel);
+                bool cmd_has_draws_to_key = false;
+                if (auto oit = g_cmdlist_depth_ops.find(cmd); oit != g_cmdlist_depth_ops.end()) {
+                    for (auto rit = oit->second.rbegin(); rit != oit->second.rend(); ++rit) {
+                        if (rit->key != key) continue;
+                        if (rit->is_clear) break;
+                        if (rit->count > 0) { cmd_has_draws_to_key = true; break; }
+                    }
+                }
+                // Only snapshot when this command list already drew to key OR the previous executed frame
+                // cleared key >=2 times. Prevents start-of-frame clears from snapshotting stale previous-frame
+                // depth in multithreaded/pipelined DX12 engines.
+                if (target_key == key && (cmd_has_draws_to_key || g_dx12.heuristic.has_multi_clear_history(key))) {
+                    should_snap = true;
+                }
             }
         }
+        bool did_snap = false;
         if (res_ref && g_dx12.device && cmd->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT &&
             g_config_view.get() && g_config_view.get()->depth_enabled) {
             ID3D12Resource* res = res_ref.Get();
             const auto rd = res->GetDesc();
-            const uintptr_t key = reinterpret_cast<uintptr_t>(res);
-            if (target_key == key || target_key == 0) {
-                g_dx12.observed_clear_depth = depth;
-                write_observed_clear_depth(g_config_view.get(), depth);
-            }
-            if (should_snap) {
+            SharedConfig* cfg = g_config_view.get();
+            const bool capture_active = (cfg->recording != 0 || cfg->preview_enabled != 0);
+            if (should_snap && capture_active) {
                 const DXGI_FORMAT typeless = to_typeless_depth(rd.Format);
                 if (g_dx12.clear_snap_tex) {
                     const auto snap = g_dx12.clear_snap_tex->GetDesc();
@@ -1173,6 +1245,7 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
                         snap.SampleDesc.Count != rd.SampleDesc.Count) {
                         // Retire safely until the most recently submitted slot's fence completes.
                         g_dx12.retired[g_dx12.last_submitted_slot].push_back(std::move(g_dx12.clear_snap_tex));
+                        std::lock_guard tlock(g_track_mutex);
                         g_dx12.clear_snap_valid_this_frame = false;
                     }
                 }
@@ -1183,26 +1256,19 @@ void STDMETHODCALLTYPE hkClearDepthStencilView(ID3D12GraphicsCommandList* cmd, D
                         rd.SampleDesc.Count);
                 }
                 if (g_dx12.clear_snap_tex) {
-                    D3D12_RESOURCE_STATES cur_state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    {
-                        std::lock_guard tlock(g_track_mutex);
-                        if (auto it_s = g_res_state.find(res); it_s != g_res_state.end()) {
-                            cur_state = it_s->second;
-                        }
-                    }
-                    if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-                        D3D12_RESOURCE_BARRIER b1 = make_transition(res, cur_state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        oResourceBarrier(cmd, 1, &b1);
-                    }
+                    // D3D12 requires res to be in DEPTH_WRITE state at ClearDepthStencilView.
+                    D3D12_RESOURCE_BARRIER b1 = make_transition(res, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    oResourceBarrier(cmd, 1, &b1);
                     cmd->CopyResource(g_dx12.clear_snap_tex.Get(), res);
-                    if (cur_state != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-                        D3D12_RESOURCE_BARRIER b2 = make_transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, cur_state);
-                        oResourceBarrier(cmd, 1, &b2);
-                    }
-                    g_dx12.clear_snap_key = key;
-                    g_dx12.clear_snap_valid_this_frame = true;
+                    D3D12_RESOURCE_BARRIER b2 = make_transition(res, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                    oResourceBarrier(cmd, 1, &b2);
+                    did_snap = true;
                 }
             }
+        }
+        if (res_ref) {
+            std::lock_guard tlock(g_track_mutex);
+            g_cmdlist_depth_ops[cmd].push_back({reinterpret_cast<uintptr_t>(res_ref.Get()), res_w, res_h, 0, true, did_snap, {}, depth});
         }
     }
     oClearDepthStencilView(cmd, dsv, flags, depth, stencil, num_rects, rects);
@@ -1327,12 +1393,15 @@ void dx12_on_present(IDXGISwapChain* swap) {
                 // Only prune already-drained command lists; never drop pending barriers for worker threads.
                 std::erase_if(g_cmdlist_barriers, [](const auto& kv) { return kv.second.empty(); });
             }
+            if (g_cmdlist_depth_ops.size() > 256) {
+                std::erase_if(g_cmdlist_depth_ops, [](const auto& kv) { return kv.second.empty(); });
+            }
             if (g_cmdlist_viewports.size() > 256) g_cmdlist_viewports.clear();
             if (g_cmdlist_bound_depth.size() > 256) g_cmdlist_bound_depth.clear();
         }
         g_dx12.heuristic.begin_frame(g_dx12.frame_idx);
+        g_dx12.clear_snap_valid_this_frame = false;
     }
-    g_dx12.clear_snap_valid_this_frame = false;
 }
 
 void dx12_on_resize(IDXGISwapChain* swap) {
@@ -1420,6 +1489,7 @@ void remove_dx12_hooks() {
         g_known_depth_res.clear();
         g_res_state.clear();
         g_cmdlist_barriers.clear();
+        g_cmdlist_depth_ops.clear();
         g_cmdlist_viewports.clear();
         g_cmdlist_bound_depth.clear();
     }

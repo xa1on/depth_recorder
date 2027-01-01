@@ -163,6 +163,9 @@ add_executable(depth_recorder WIN32
 )
 target_include_directories(depth_recorder PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(depth_recorder PRIVATE comctl32 comdlg32 shell32 ole32 libzstd_static)
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+    target_compile_options(depth_recorder PRIVATE /arch:AVX2)
+endif()
 
 # 3. Automated tests and synthetic capture targets
 if(CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -174,6 +177,9 @@ add_executable(test_ipc_ffmpeg
 )
 target_include_directories(test_ipc_ffmpeg PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(test_ipc_ffmpeg PRIVATE libzstd_static)
+if(MSVC)
+    target_compile_options(test_ipc_ffmpeg PRIVATE /arch:AVX2)
+endif()
 add_test(NAME test_recording_timeline COMMAND test_ipc_ffmpeg --timing-only)
 add_test(NAME test_ipc_ffmpeg COMMAND test_ipc_ffmpeg)
 set_tests_properties(test_ipc_ffmpeg PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 40)
@@ -191,6 +197,7 @@ add_executable(test_drd_packer
     tests/test_drd_packer.cpp
 )
 target_include_directories(test_drd_packer PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+target_link_libraries(test_drd_packer PRIVATE libzstd_static)
 if(MSVC)
     target_compile_options(test_drd_packer PRIVATE /arch:AVX2)
 endif()

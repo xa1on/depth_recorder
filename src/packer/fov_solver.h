@@ -1035,6 +1035,8 @@ inline void smooth_segment_fov(
     std::vector<double>& out_confs,
     int window = 7,
     double step_deg = 4.0) {
+    constexpr double kMinPairConf = 0.15;
+    constexpr double kMinIsolatedSelfConf = 0.35;
     const int n = static_cast<int>(estimates.size());
     out_fovs.assign(n, 0.0);
     out_has_fov.assign(n, false);
@@ -1050,28 +1052,48 @@ inline void smooth_segment_fov(
         const double ci = (std::isfinite(raw_ci) && raw_ci > 0.0) ? std::clamp(raw_ci, 0.0, 1.0) : 0.0;
         const double fi = estimates[i].fov_y_deg;
         const bool hi = estimates[i].has_fov && std::isfinite(fi);
+        const bool self_solved = hi && ci >= kMinPairConf;
         double w_sum = 0.0;
         for (int j = std::max(0, i - half); j <= std::min(n - 1, i + half); ++j) {
             const auto& ej = estimates[j];
-            if (!ej.has_fov || !std::isfinite(ej.fov_y_deg) || !std::isfinite(ej.confidence) || ej.confidence <= 0.05) continue;
+            if (!ej.has_fov || !std::isfinite(ej.fov_y_deg) || !std::isfinite(ej.confidence) || ej.confidence < kMinPairConf) continue;
             const double wj = std::clamp(ej.confidence, 0.0, 1.0);
             if (hi && ci > 0.25 && std::fabs(ej.fov_y_deg - fi) > step_deg) continue;
             vw.push_back({ej.fov_y_deg, wj});
             w_sum += wj;
         }
-        if (!vw.empty()) {
-            std::sort(vw.begin(), vw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-            double acc = 0.0;
-            double med = vw.back().first;
-            for (const auto& [v, w] : vw) {
-                acc += w;
-                if (acc >= 0.5 * w_sum) { med = v; break; }
-            }
-            const double mean_w = w_sum / static_cast<double>(vw.size());
-            out_has_fov[i] = true;
-            out_fovs[i] = med;
-            out_confs[i] = (ci > 0.05) ? std::max(ci, 0.6 * mean_w) : (0.5 * mean_w);
+        if (vw.empty()) continue;
+
+        std::sort(vw.begin(), vw.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        double acc = 0.0;
+        double med = vw.back().first;
+        for (const auto& [v, w] : vw) {
+            acc += w;
+            if (acc >= 0.5 * w_sum) { med = v; break; }
         }
+        int agree_count = 0;
+        double agree_w_sum = 0.0;
+        for (const auto& [v, w] : vw) {
+            if (std::fabs(v - med) <= step_deg) {
+                ++agree_count;
+                agree_w_sum += w;
+            }
+        }
+        const bool corroborated = (agree_count >= 2 && agree_w_sum >= 0.5 * w_sum);
+        if (!corroborated) {
+            // Never extrapolate an uncorroborated or split-disagreement estimate to unsolved neighbors;
+            // only keep an isolated self-solve when its own confidence is genuinely high.
+            if (self_solved && ci >= kMinIsolatedSelfConf) {
+                out_has_fov[i] = true;
+                out_fovs[i] = fi;
+                out_confs[i] = ci;
+            }
+            continue;
+        }
+        const double agree_mean_w = agree_w_sum / static_cast<double>(agree_count);
+        out_has_fov[i] = true;
+        out_fovs[i] = med;
+        out_confs[i] = self_solved ? std::max(ci, 0.6 * agree_mean_w) : (0.5 * agree_mean_w);
     }
 }
 

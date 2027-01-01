@@ -942,11 +942,18 @@ static void maybe_snapshot_before_vk_clear(DeviceData* dev, VkCommandBuffer cmd,
                                            const ImageInfo& img_info, VkImageLayout cur_layout) {
     if (!dev->CmdCopyImage || !img_info.sampleable || !dev->res_initialized) return;
     dr::SharedConfig* cfg = g_config_view.get();
-    if (!cfg || !cfg->depth_enabled) return;
+    if (!cfg || !cfg->depth_enabled || (!cfg->recording && !cfg->preview_enabled)) return;
     const uint64_t key = handle_id(depth_img);
     const auto ranked = dev->heuristic.ranked_candidates();
     const uint64_t target_key = dr::active_depth_key_for_clear(ranked, dev->depth_sel);
     if (target_key != key) return;
+    bool cmd_has_draws_to_img = false;
+    if (auto eit = dev->cmd_events.find(cmd); eit != dev->cmd_events.end()) {
+        for (const auto& e : eit->second) {
+            if (!e.is_layout_change && e.img == depth_img) { cmd_has_draws_to_img = true; break; }
+        }
+    }
+    if (!cmd_has_draws_to_img && !dev->heuristic.has_multi_clear_history(key)) return;
     if (!dev->heuristic.should_snapshot_before_clear(key, 1)) return;
 
     if (!dev->clear_snap_img || dev->clear_snap_w != img_info.width || dev->clear_snap_h != img_info.height ||
@@ -1513,13 +1520,14 @@ VKAPI_ATTR VkResult VKAPI_CALL hook_vkQueuePresentKHR(VkQueue queue, const VkPre
                             read_slot, g_ipc_ring, cfg, dev->frame_idx, dev->qpc_freq, w, h,
                             [&](uint8_t* dst) -> bool {
                                 if (!has_color) return false;
-                                std::memcpy(dst, dev->color_mapped[read_slot], static_cast<size_t>(w) * h * 4);
+                                dr::memcpy_streaming(dst, static_cast<const uint8_t*>(dev->color_mapped[read_slot]),
+                                                     static_cast<size_t>(w) * h * 4);
                                 return true;
                             },
                             [&](uint8_t* dst) -> bool {
                                 if (!has_depth) return false;
-                                std::memcpy(dst, dev->depth_mapped[read_slot],
-                                            static_cast<size_t>(w) * h * dev->slots.slots[read_slot].depth_bpp);
+                                dr::memcpy_streaming(dst, static_cast<const uint8_t*>(dev->depth_mapped[read_slot]),
+                                                     static_cast<size_t>(w) * h * dev->slots.slots[read_slot].depth_bpp);
                                 return true;
                             });
                         if (!published) break;

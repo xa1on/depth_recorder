@@ -1,5 +1,6 @@
 #include "packer/drd_log16.h"
 #include "packer/fov_solver.h"
+#include "recorder/depth_zstd_writer.h"
 
 #include <windows.h>
 #undef near
@@ -73,6 +74,22 @@ void test_log16_and_forward_z() {
     byte_shuffle_2(u16_rev.data(), shuf.data(), u16_rev.size());
     byte_unshuffle_2(shuf.data(), unshuf.data(), u16_rev.size());
     CHECK(unshuf == u16_rev);
+
+    // 4. reconcile_clear_depth catches contradictory or missing clear_depth
+    {
+        std::vector<float> rev_scene(4096);
+        for (size_t i = 0; i < rev_scene.size(); ++i) rev_scene[i] = 0.0005f + 0.015f * (static_cast<float>(i) / 4096.0f);
+        bool ov = false;
+        CHECK(reconcile_clear_depth(1.0f, rev_scene.data(), rev_scene.size(), &ov) == 0.0f && ov);
+        CHECK(reconcile_clear_depth(0.0f, rev_scene.data(), rev_scene.size(), &ov) == 0.0f && !ov);
+        CHECK(reconcile_clear_depth(std::numeric_limits<float>::quiet_NaN(), rev_scene.data(), rev_scene.size(), &ov) == 0.0f && !ov);
+
+        std::vector<float> fwd_scene(4096);
+        for (size_t i = 0; i < fwd_scene.size(); ++i) fwd_scene[i] = 0.90f + 0.099f * (static_cast<float>(i) / 4096.0f);
+        CHECK(reconcile_clear_depth(0.0f, fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && ov);
+        CHECK(reconcile_clear_depth(1.0f, fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && !ov);
+        CHECK(reconcile_clear_depth(std::numeric_limits<float>::quiet_NaN(), fwd_scene.data(), fwd_scene.size(), &ov) == 1.0f && !ov);
+    }
     std::printf("[PASS] C++20 log16 Forward-Z/Reversed-Z round-trip (max_rel_err=%.6f)\n", max_rel);
 }
 
@@ -92,6 +109,42 @@ void test_qc_and_segmentation() {
         }
     }
     CHECK(convert_depth_f32_to_log16_and_qc(rich.data(), 640, 480, 0.0f, true, nullptr).passed);
+
+    // High invalid_frac (>50%, e.g. misfired clear_snap masking 95% of world) must FAIL all 3 QC paths,
+    // while realistic FPS viewmodel masking (~20% invalid) must PASS.
+    {
+        std::vector<float> mostly_inv = rich;
+        for (size_t i = 0; i < (640 * 480 * 95) / 100; ++i) mostly_inv[i] = -mostly_inv[i];
+        const auto q_bad = convert_depth_f32_to_log16_and_qc(mostly_inv.data(), 640, 480, 0.0f, true, nullptr);
+        CHECK(!q_bad.passed && std::string(q_bad.reason) == "invalid_frac>0.50");
+
+        std::vector<uint8_t> shuf2(640 * 480 * 2);
+        convert_f32_to_shuf2_log16(mostly_inv.data(), 640, 480, 0.0f, true, shuf2.data(), shuf2.data() + 640 * 480);
+        const auto q_bad2 = qc_and_disp_from_shuf2_log16(shuf2.data(), 640, 480);
+        CHECK(!q_bad2.passed && std::string(q_bad2.reason) == "invalid_frac>0.50");
+
+        std::vector<float> viewmodel = rich;
+        for (size_t i = 0; i < (640 * 480 * 20) / 100; ++i) viewmodel[i] = -viewmodel[i];
+        CHECK(convert_depth_f32_to_log16_and_qc(viewmodel.data(), 640, 480, 0.0f, true, nullptr).passed);
+        convert_f32_to_shuf2_log16(viewmodel.data(), 640, 480, 0.0f, true, shuf2.data(), shuf2.data() + 640 * 480);
+        CHECK(qc_and_disp_from_shuf2_log16(shuf2.data(), 640, 480).passed);
+    }
+
+    // Whole-frame clipped/flat RGB luma QC
+    std::vector<uint8_t> black(640 * 480, 1);
+    for (int i = 0; i < 640 * 4; ++i) black[i] = 220; // <1% bright HUD on pitch-black fade
+    CHECK(!check_luma_qc(black.data(), 640, 480));
+    std::vector<uint8_t> white(640 * 480, 254);
+    CHECK(!check_luma_qc(white.data(), 640, 480));
+    std::vector<uint8_t> flat_gray(640 * 480, 128);
+    CHECK(!check_luma_qc(flat_gray.data(), 640, 480));
+    std::vector<uint8_t> normal(640 * 480);
+    for (int y = 0; y < 480; ++y) for (int x = 0; x < 640; ++x) normal[y * 640 + x] = static_cast<uint8_t>((x + y) & 255);
+    CHECK(check_luma_qc(normal.data(), 640, 480));
+    // Dark night scene (visible low-luma geometry, NOT clipped black) must pass
+    std::vector<uint8_t> dark_night(640 * 480);
+    for (int y = 0; y < 480; ++y) for (int x = 0; x < 640; ++x) dark_night[y * 640 + x] = static_cast<uint8_t>(6 + (x % 24));
+    CHECK(check_luma_qc(dark_night.data(), 640, 480));
 
     std::vector<FrameRowMeta> rows(10);
     for (auto& r : rows) r.delta_ms = 18.0;
@@ -158,18 +211,40 @@ void test_fov_solver() {
 
 void test_tar_writer() {
     const auto tmp = std::filesystem::temp_directory_path() / "test_drd_packer.tar";
+    const auto tmp_staging = std::filesystem::path(tmp.string() + ".tmp");
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+    std::filesystem::remove(tmp_staging, ec);
     {
         TarWriter tw;
         CHECK(tw.open(tmp.string()));
         CHECK(!tw.add_file(std::string(100, 'a'), "x", 1)); // >=100 char name rejected
         const std::string payload = "hello webdataset";
         CHECK(tw.add_file("sample_0000.txt", payload.data(), payload.size()));
+        // Hold .tmp open without FILE_SHARE_DELETE for 150ms (simulates Windows Defender scan lock on close)
+        HANDLE lock_h = CreateFileW(tmp_staging.wstring().c_str(), GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(lock_h != INVALID_HANDLE_VALUE);
+        std::thread releaser([lock_h] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            CloseHandle(lock_h);
+        });
         CHECK(tw.close());
+        releaser.join();
     }
     const auto sz = std::filesystem::file_size(tmp);
     CHECK(sz == 512 + 512 + 1024);
-    std::filesystem::remove(tmp);
-    std::puts("[PASS] C++20 POSIX ustar TarWriter");
+    std::filesystem::remove(tmp, ec);
+
+    // Verify abort() cleans up .tmp without publishing final .tar
+    {
+        TarWriter tw;
+        CHECK(tw.open(tmp.string()));
+        CHECK(tw.add_file("partial.txt", "abc", 3));
+        tw.abort();
+    }
+    CHECK(!std::filesystem::exists(tmp) && !std::filesystem::exists(tmp_staging));
+    std::puts("[PASS] C++20 POSIX ustar TarWriter (retry-on-lock & abort)");
 }
 
 void test_adversarial_fuzz_invariants() {
@@ -233,6 +308,49 @@ void test_adversarial_fuzz_invariants() {
         CHECK(has_f[11] && std::fabs(fovs[11] - 70.0) < 0.5);
         CHECK(has_f[12] && std::fabs(fovs[12] - 45.0) < 0.5);
         CHECK(has_f[18] && std::fabs(fovs[18] - 45.0) < 0.5);
+
+        // 3b. Low-confidence outlier leak & uncorroborated extrapolation regression:
+        // (a) Single noisy low-conf pair (e.g. conf=0.057, 101.3 deg) must NOT leak to any frame.
+        {
+            std::vector<PairFovEstimate> noisy(16);
+            noisy[4].has_fov = true; noisy[4].fov_y_deg = 101.3; noisy[4].confidence = 0.057;
+            smooth_segment_fov(noisy, fovs, has_f, confs);
+            for (size_t i = 0; i < noisy.size(); ++i) CHECK(!has_f[i] && confs[i] == 0.0);
+        }
+        // (b) Single uncorroborated moderate-conf outlier (conf=0.25) must NOT leak to any frame.
+        {
+            std::vector<PairFovEstimate> spike(16);
+            spike[6].has_fov = true; spike[6].fov_y_deg = 101.3; spike[6].confidence = 0.25;
+            smooth_segment_fov(spike, fovs, has_f, confs);
+            for (size_t i = 0; i < spike.size(); ++i) CHECK(!has_f[i] && confs[i] == 0.0);
+        }
+        // (c) Single high-conf isolated solve (conf=0.70) is kept ONLY on itself, never extrapolated to unsolved neighbors.
+        {
+            std::vector<PairFovEstimate> iso(16);
+            iso[6].has_fov = true; iso[6].fov_y_deg = 60.0; iso[6].confidence = 0.70;
+            smooth_segment_fov(iso, fovs, has_f, confs);
+            for (size_t i = 0; i < iso.size(); ++i) {
+                if (i == 6) CHECK(has_f[i] && std::fabs(fovs[i] - 60.0) < 1e-6 && std::fabs(confs[i] - 0.70) < 1e-6);
+                else CHECK(!has_f[i] && confs[i] == 0.0);
+            }
+        }
+        // (d) Two strongly disagreeing neighbors (50 deg vs 95 deg) must NOT extrapolate to unsolved frames.
+        {
+            std::vector<PairFovEstimate> split(16);
+            split[5].has_fov = true; split[5].fov_y_deg = 50.0; split[5].confidence = 0.40;
+            split[7].has_fov = true; split[7].fov_y_deg = 95.0; split[7].confidence = 0.40;
+            smooth_segment_fov(split, fovs, has_f, confs);
+            CHECK(!has_f[4] && !has_f[6] && !has_f[8]);
+        }
+        // (e) Two agreeing pairs (50.2 deg & 50.8 deg, conf=0.30) DO corroborate and interpolate adjacent unsolved frames.
+        {
+            std::vector<PairFovEstimate> agree(16);
+            agree[5].has_fov = true; agree[5].fov_y_deg = 50.2; agree[5].confidence = 0.30;
+            agree[7].has_fov = true; agree[7].fov_y_deg = 50.8; agree[7].confidence = 0.30;
+            smooth_segment_fov(agree, fovs, has_f, confs);
+            CHECK(has_f[5] && has_f[6] && has_f[7]);
+            CHECK(std::fabs(fovs[6] - 50.2) < 1.0 && confs[6] >= 0.14);
+        }
     }
 
     // 4. Random bit-pattern float fuzz on convert_depth_f32_to_log16_and_qc
@@ -388,6 +506,187 @@ void test_packer_cli_hardening() {
     std::puts("[PASS] C++20 drd_packer CLI hardening");
 }
 
+void test_live_log16_drd_roundtrip() {
+    constexpr uint32_t W = 128, H = 96;
+    constexpr size_t N = W * H;
+    for (float clear_d : {0.0f, 1.0f}) {
+        std::vector<float> f32(N);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                const size_t i = static_cast<size_t>(y) * W + x;
+                if (y < 4) { f32[i] = clear_d; continue; }
+                if (y == 4 && x < 10) { f32[i] = -0.25f; continue; }
+                if (y == 4 && x == 10) { f32[i] = std::numeric_limits<float>::quiet_NaN(); continue; }
+                const float disp = 0.002f + 0.5f * (static_cast<float>(y) / H) + 0.05f * std::sin(static_cast<float>(x) * 0.1f);
+                f32[i] = (clear_d < 0.5f) ? disp : (1.0f - disp);
+            }
+        }
+        // Reference path: DRD1 shuf4 -> convert_shuf4_to_shuf2_log16_and_qc
+        std::vector<uint8_t> shuf4(N * 4), ref_lo(N), ref_hi(N);
+        std::vector<float> ref_half((W / 2) * (H / 2));
+        dr::byte_shuffle_4(reinterpret_cast<const uint8_t*>(f32.data()), shuf4.data(), N);
+        const auto ref_qc = convert_shuf4_to_shuf2_log16_and_qc(
+            shuf4.data(), W, H, clear_d, true, ref_lo.data(), ref_hi.data(), ref_half.data());
+
+        // Live log16 path: convert_f32_to_shuf2_log16 -> qc_and_disp_from_shuf2_log16
+        std::vector<uint8_t> live_shuf2(N * 2);
+        convert_f32_to_shuf2_log16(f32.data(), W, H, clear_d, true, live_shuf2.data(), live_shuf2.data() + N);
+        CHECK(std::memcmp(live_shuf2.data(), ref_lo.data(), N) == 0);
+        CHECK(std::memcmp(live_shuf2.data() + N, ref_hi.data(), N) == 0);
+
+        std::vector<float> live_half((W / 2) * (H / 2));
+        const auto live_qc = qc_and_disp_from_shuf2_log16(live_shuf2.data(), W, H, live_half.data());
+        CHECK(live_qc.passed == ref_qc.passed && live_qc.passed);
+        CHECK(live_qc.unique_12bit_bins == ref_qc.unique_12bit_bins);
+        CHECK(std::fabs(live_qc.sky_frac - ref_qc.sky_frac) < 1e-5f);
+        CHECK(std::fabs(live_qc.invalid_frac - ref_qc.invalid_frac) < 1e-5f);
+        double max_disp_rel = 0.0;
+        for (size_t k = 0; k < ref_half.size(); ++k) {
+            if (ref_half[k] > 1e-4f) {
+                max_disp_rel = std::max(max_disp_rel, std::fabs(static_cast<double>(live_half[k]) - ref_half[k]) / ref_half[k]);
+            }
+        }
+        CHECK(max_disp_rel < 3e-4);
+
+        // End-to-end ZstdDepthWriter -> drd_packer inspect round-trip
+        const auto root = std::filesystem::temp_directory_path() /
+            ("test_drd_log16_" + std::to_string(GetCurrentProcessId()) + "_" + (clear_d < 0.5f ? "rev" : "fwd"));
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        std::filesystem::create_directories(root, ec);
+        dr::ZstdDepthWriter writer;
+        CHECK(writer.open((root / "t_depth.drd").wstring(), W, H, 1, clear_d));
+        CHECK(writer.is_log16());
+        auto owned_f32 = std::make_shared<std::vector<float>>(f32);
+        CHECK(writer.write_frame(reinterpret_cast<const uint8_t*>(owned_f32->data()), static_cast<uint32_t>(N * 4), 0, 1000, owned_f32));
+        CHECK(writer.close());
+        CHECK(owned_f32.use_count() == 1);
+        CHECK(writer.frames_written() == 1 && writer.total_compressed_bytes() > 0);
+
+        wchar_t exe_buf[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        const auto packer_exe = std::filesystem::path(exe_buf).parent_path() / L"drd_packer.exe";
+        if (std::filesystem::is_regular_file(packer_exe)) {
+            const std::string meta = std::string(R"({"game_exe":"a.exe","backend":"DX11","swap_width":128,"swap_height":96,"target_fps":30,"observed_clear_depth":)") +
+                (clear_d < 0.5f ? "0.0}" : "1.0}");
+            { std::ofstream o(root / "clip_meta.json", std::ios::binary); o.write(meta.data(), static_cast<std::streamsize>(meta.size())); }
+            const std::string jl = R"({"seq":0,"capture_frame_idx":0,"qpc":1000,"qpc_freq":10000000,"delta_ms":0.0,"dropped_since_prev":0,"flags":0,"sky_frac":0.0,"post_clear_frac":0.0})";
+            { std::ofstream o(root / "frames.jsonl", std::ios::binary); o.write(jl.data(), static_cast<std::streamsize>(jl.size())); }
+            { std::ofstream o(root / "t_color.mkv", std::ios::binary); o.write("dummy", 5); }
+            std::wstring cmd = L"\"" + packer_exe.wstring() + L"\" inspect \"" + root.wstring() + L"\" --fov-pairs 0";
+            STARTUPINFOW si{sizeof(si)};
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi{};
+            CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+            CloseHandle(pi.hThread);
+            CHECK(WaitForSingleObject(pi.hProcess, 8000) == WAIT_OBJECT_0);
+            DWORD code = 999;
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CHECK(code == 0);
+        }
+        std::filesystem::remove_all(root, ec);
+    }
+    std::puts("[PASS] C++20 live log16 DRD writer & drd_packer round-trip (0-LSB exact)");
+}
+
+void test_packer_e2e_stream_copy_and_stride() {
+    wchar_t exe_buf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    const auto bin_dir = std::filesystem::path(exe_buf).parent_path();
+    const auto packer_exe = bin_dir / L"drd_packer.exe";
+    const auto ffmpeg_exe = bin_dir / L"ffmpeg.exe";
+    if (!std::filesystem::is_regular_file(packer_exe) || !std::filesystem::is_regular_file(ffmpeg_exe)) return;
+
+    constexpr uint32_t W = 128, H = 96, NF = 16;
+    const auto root = std::filesystem::temp_directory_path() /
+        ("test_drdp_e2e_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+    const auto clip_dir = root / "clip_e2e";
+    std::filesystem::create_directories(clip_dir, ec);
+
+    auto run_proc = [](std::wstring cmd) -> DWORD {
+        STARTUPINFOW si{sizeof(si)};
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi{};
+        CHECK(CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi));
+        CloseHandle(pi.hThread);
+        CHECK(WaitForSingleObject(pi.hProcess, 30000) == WAIT_OBJECT_0);
+        DWORD code = 999;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hProcess);
+        return code;
+    };
+
+    // 1. Synthesize 16-frame -g 8 full-range BT.709 4:4:4 MKV + matching log16 DRD + metadata
+    const auto raw_yuv = root / "in.yuv";
+    {
+        std::ofstream o(raw_yuv, std::ios::binary);
+        std::vector<uint8_t> yuv(W * H * 3, 128);
+        for (uint32_t f = 0; f < NF; ++f) {
+            for (uint32_t y = 0; y < H; ++y)
+                for (uint32_t x = 0; x < W; ++x)
+                    yuv[static_cast<size_t>(y) * W + x] = static_cast<uint8_t>((x * 2 + y + f * 7) & 255);
+            o.write(reinterpret_cast<const char*>(yuv.data()), static_cast<std::streamsize>(yuv.size()));
+        }
+    }
+    const auto mkv_path = clip_dir / "e2e_color.mkv";
+    CHECK(run_proc(L"\"" + ffmpeg_exe.wstring() +
+                   L"\" -nostdin -y -hide_banner -loglevel error -f rawvideo -pixel_format yuv444p -video_size 128x96 "
+                   L"-framerate 30 -colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc -i \"" +
+                   raw_yuv.wstring() + L"\" -c:v libx264 -preset ultrafast -crf 12 -pix_fmt yuv444p -bf 0 -g 8 "
+                   L"-x264-params colorprim=bt709:transfer=iec61966-2-1:colormatrix=bt709:fullrange=on "
+                   L"-colorspace bt709 -color_primaries bt709 -color_trc iec61966-2-1 -color_range pc \"" +
+                   mkv_path.wstring() + L"\"") == 0);
+
+    dr::ZstdDepthWriter writer;
+    CHECK(writer.open((clip_dir / "e2e_depth.drd").wstring(), W, H, 1, 0.0f));
+    std::vector<float> f32(W * H);
+    for (uint32_t y = 0; y < H; ++y)
+        for (uint32_t x = 0; x < W; ++x)
+            f32[static_cast<size_t>(y) * W + x] = 0.005f + 0.4f * (static_cast<float>(y) / H) + 0.05f * std::sin(static_cast<float>(x) * 0.1f);
+    for (uint32_t i = 0; i < NF; ++i) {
+        auto frame_buf = std::make_shared<std::vector<float>>(f32);
+        CHECK(writer.write_frame(reinterpret_cast<const uint8_t*>(frame_buf->data()), static_cast<uint32_t>(f32.size() * 4),
+                                 i, static_cast<int64_t>(i) * 333333, frame_buf));
+    }
+    CHECK(writer.close());
+
+    {
+        std::ofstream o(clip_dir / "clip_meta.json", std::ios::binary);
+        const std::string meta = R"({"game_exe":"e2e.exe","backend":"DX11","swap_width":128,"swap_height":96,"target_fps":30,"observed_clear_depth":0.0})";
+        o.write(meta.data(), static_cast<std::streamsize>(meta.size()));
+    }
+    {
+        std::ofstream o(clip_dir / "frames.jsonl", std::ios::binary);
+        for (uint32_t i = 0; i < NF; ++i) {
+            o << R"({"seq":)" << i << R"(,"capture_frame_idx":)" << i
+              << R"(,"qpc":)" << (1000 + i * 333333)
+              << R"(,"qpc_freq":10000000,"delta_ms":33.333,"dropped_since_prev":0,"flags":0,"sky_frac":0.0,"post_clear_frac":0.0})" << "\n";
+        }
+    }
+
+    // 2. Pack with keyframe-aligned stride=8 (pipe:1 stream-copy path -> 2 micro-clips)
+    const auto out_sc = root / "shards_sc";
+    CHECK(run_proc(L"\"" + packer_exe.wstring() + L"\" pack \"" + clip_dir.wstring() +
+                   L"\" --out \"" + out_sc.wstring() + L"\" --clip-len 8 --clip-stride 8 --fov-step 4") == 0);
+    const auto tar_sc = out_sc / "e2e" / "shard_00000.tar";
+    CHECK(std::filesystem::is_regular_file(tar_sc) && std::filesystem::file_size(tar_sc) > 4096);
+
+    // 3. Pack with non-aligned stride=4 (must safely fall back to Yuv444p encode, never OOB-read HalfGray)
+    const auto out_ov = root / "shards_ov";
+    CHECK(run_proc(L"\"" + packer_exe.wstring() + L"\" pack \"" + clip_dir.wstring() +
+                   L"\" --out \"" + out_ov.wstring() + L"\" --clip-len 8 --clip-stride 4 --fov-step 4 --software-encoder") == 0);
+    const auto tar_ov = out_ov / "e2e" / "shard_00000.tar";
+    CHECK(std::filesystem::is_regular_file(tar_ov) && std::filesystem::file_size(tar_ov) > 4096);
+
+    std::filesystem::remove_all(root, ec);
+    std::puts("[PASS] C++20 drd_packer E2E pipe:1 stream-copy & overlapping-stride fallback");
+}
+
 } // namespace
 
 int main() {
@@ -398,6 +697,8 @@ int main() {
         test_tar_writer();
         test_adversarial_fuzz_invariants();
         test_packer_cli_hardening();
+        test_live_log16_drd_roundtrip();
+        test_packer_e2e_stream_copy_and_stride();
         std::puts("All C++20 drd_packer self-checks PASSED.");
         return 0;
     } catch (const std::exception& e) {

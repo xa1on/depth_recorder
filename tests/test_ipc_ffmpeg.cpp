@@ -1,4 +1,5 @@
 #include "common/depth_math.h"
+#include "common/win32_utils.h"
 #include "common/frame_extent.h"
 #include "common/ipc_ring.h"
 #include "hook/slot_ring.h"
@@ -440,13 +441,29 @@ void test_depth_selection_and_config_atomics() {
         // first clear snaps world, second clear must NOT overwrite with smaller viewmodel pass,
         // and Present must prefer the world clear_snap.
         h.begin_frame(3);
+        CHECK(!h.has_multi_clear_history(0xD1)); // previous frame had only 1 clear
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080); // start-of-frame clear
         h.record_draws(0xD1, 100, 1920, 1080, 1920, 1080);
         CHECK(h.should_snapshot_before_clear(0xD1, 1));
-        h.record_clear(0xD1, 1920, 1080, 1920, 1080);
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080); // mid-frame viewmodel clear
         h.record_draws(0xD1, 12, 1920, 1080, 1920, 1080);
         CHECK(!h.should_snapshot_before_clear(0xD1, 1));
         CHECK(h.prefer_clear_snap(0xD1));
         CHECK(h.draws_after_clear(0xD1) == 12);
+
+        // Next frame remembers multi-clear history (prev_clears == 2), then clears history if back to 1 clear.
+        h.begin_frame(4);
+        CHECK(h.has_multi_clear_history(0xD1));
+        h.record_clear(0xD1, 1920, 1080, 1920, 1080, 0.0f);
+        h.record_draws(0xD1, 100, 1920, 1080, 1920, 1080);
+        // Unrelated buffer clearing to 1.0 must NOT pollute 0xD1's per-candidate last_clear_depth.
+        h.record_clear(0xD2, 1920, 1080, 1920, 1080, 1.0f);
+        h.record_draws(0xD2, 5, 1920, 1080, 1920, 1080);
+        const auto ranked4 = h.ranked_candidates();
+        CHECK(ranked4.size() == 2 && ranked4[0].key == 0xD1 && ranked4[0].last_clear_depth == 0.0f);
+        CHECK(ranked4[1].key == 0xD2 && ranked4[1].last_clear_depth == 1.0f);
+        h.begin_frame(5);
+        CHECK(!h.has_multi_clear_history(0xD1));
     }
 }
 
@@ -823,6 +840,131 @@ void test_encoder(const std::wstring& ffmpeg, const std::filesystem::path& direc
         CHECK(std::abs(static_cast<int>(ml_color[base + 1]) - static_cast<int>(40 + f * 35)) <= 3);
         CHECK(std::abs(static_cast<int>(ml_color[base + 2]) - static_cast<int>(20 + f * 40)) <= 3);
     }
+
+    // Verify prefer_ml_nvenc switches ML codec preference cleanly (and invalidates EncoderKey)
+    {
+        dr::EncoderSettings ml_pref = settings;
+        ml_pref.depth_mode = dr::DepthMode::RawFloat32;
+        ml_pref.ml_capture = true;
+        ml_pref.software_only = false;
+        ml_pref.prefer_ml_nvenc = false;
+        CHECK(encoder.prepare(160, 120, ml_pref));
+        CHECK(encoder.prepared_codec() == "libx264");
+        ml_pref.prefer_ml_nvenc = true;
+        CHECK(encoder.prepare(160, 120, ml_pref));
+        CHECK(encoder.prepared_codec() == "h264_nvenc" || encoder.prepared_codec() == "libx264");
+        ml_pref.prefer_ml_nvenc = false;
+        CHECK(encoder.prepare(160, 120, ml_pref));
+        CHECK(encoder.prepared_codec() == "libx264");
+    }
+
+    // Verify AVX2 RGBA/BGRA -> full-range BT.709 YUV444P parity (including non-multiple-of-16 tail & neutral grays)
+    {
+        constexpr uint32_t tw = 37, th = 19; // non-multiple of 16 to exercise both AVX2 and scalar tail
+        constexpr size_t tn = tw * th;
+        std::vector<uint8_t> src(tn * 4), yuv(tn * 3);
+        for (bool is_rgba : {false, true}) {
+            for (size_t i = 0; i < tn; ++i) {
+                const uint8_t r = (i < 256) ? static_cast<uint8_t>(i) : static_cast<uint8_t>((i * 37) & 255);
+                const uint8_t g = (i < 256) ? static_cast<uint8_t>(i) : static_cast<uint8_t>((i * 73 + 17) & 255);
+                const uint8_t b = (i < 256) ? static_cast<uint8_t>(i) : static_cast<uint8_t>((i * 131 + 53) & 255);
+                src[i * 4 + (is_rgba ? 0 : 2)] = r;
+                src[i * 4 + 1] = g;
+                src[i * 4 + (is_rgba ? 2 : 0)] = b;
+                src[i * 4 + 3] = 255;
+            }
+            dr::convert_rgbx_to_yuv444p_bt709_full(src.data(), yuv.data(), tw, th, is_rgba);
+            for (size_t i = 0; i < tn; ++i) {
+                const double r = src[i * 4 + (is_rgba ? 0 : 2)];
+                const double g = src[i * 4 + 1];
+                const double b = src[i * 4 + (is_rgba ? 2 : 0)];
+                const double y_ref = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                const double u_ref = 128.0 - 0.1145721 * r - 0.3854279 * g + 0.5 * b;
+                const double v_ref = 128.0 + 0.5 * r - 0.4541529 * g - 0.0458471 * b;
+                CHECK(std::abs(static_cast<double>(yuv[i]) - y_ref) <= 1.0);
+                CHECK(std::abs(static_cast<double>(yuv[tn + i]) - u_ref) <= 1.0);
+                CHECK(std::abs(static_cast<double>(yuv[tn * 2 + i]) - v_ref) <= 1.0);
+                if (i < 256) {
+                    // Neutral grays must be bit-exact (Y=i, U=128, V=128).
+                    CHECK(yuv[i] == static_cast<uint8_t>(i) && yuv[tn + i] == 128 && yuv[tn * 2 + i] == 128);
+                }
+            }
+        }
+    }
+
+    // Verify memcpy_streaming handles arbitrary unaligned dst/src offsets and sizes cleanly
+    {
+        std::vector<uint8_t> src(4096 + 64), dst(4096 + 64, 0);
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>((i * 29 + 7) & 255);
+        for (size_t off : {0u, 1u, 3u, 7u, 15u}) {
+            for (size_t len : {0u, 17u, 255u, 256u, 513u, 4096u}) {
+                std::fill(dst.begin(), dst.end(), 0xCC);
+                dr::memcpy_streaming(dst.data() + off, src.data() + (off ^ 5u), len);
+                CHECK(std::memcmp(dst.data() + off, src.data() + (off ^ 5u), len) == 0);
+                if (off > 0) CHECK(dst[off - 1] == 0xCC);
+                CHECK(dst[off + len] == 0xCC);
+            }
+        }
+    }
+}
+
+void test_spawn_handle_isolation_and_rename_retry() {
+    const auto base = std::filesystem::temp_directory_path() /
+        (L"dr-handle-iso-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    const auto staging = base / L"clip_partial";
+    const auto final_dir = base / L"clip_final";
+    std::filesystem::create_directories(staging);
+
+    // 1. Open an inheritable MSVC CRT file handle inside staging_partial (mirrors frames.jsonl / _depth.drd).
+    std::ofstream live_file(staging / L"frames.jsonl", std::ios::binary | std::ios::trunc);
+    CHECK(live_file.is_open());
+    live_file << "{\"seq\":0}\n";
+    live_file.flush();
+
+    // 2. Spawn a live child process via spawn_process_with_handles with duplicate stdout==stderr pipe handles.
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE read_h = nullptr, write_h = nullptr;
+    CHECK(CreatePipe(&read_h, &write_h, &sa, 4096));
+    SetHandleInformation(read_h, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring cmd = L"cmd.exe /c \"echo child_ok & ping -n 2 127.0.0.1 >nul\"";
+    PROCESS_INFORMATION pi{};
+    CHECK(dr::spawn_process_with_handles(cmd, CREATE_NO_WINDOW, nullptr, write_h, write_h, pi));
+    CloseHandle(write_h);
+    CloseHandle(pi.hThread);
+
+    // Wait until the child is definitely running (stdout received) before closing & renaming in parent.
+    char buf[64]{};
+    DWORD got = 0;
+    CHECK(ReadFile(read_h, buf, sizeof(buf) - 1, &got, nullptr) && got > 0);
+    CHECK(std::string_view(buf, got).find("child_ok") != std::string_view::npos);
+
+    // 3. Close parent handle and IMMEDIATELY rename staging -> final while child is STILL alive.
+    // Without PROC_THREAD_ATTRIBUTE_HANDLE_LIST, the child holds an inherited handle to frames.jsonl and rename fails!
+    live_file.close();
+    std::error_code ec;
+    std::filesystem::rename(staging, final_dir, ec);
+    CHECK(!ec);
+    CHECK(std::filesystem::is_regular_file(final_dir / L"frames.jsonl"));
+
+    // 4. Verify rename_with_retry succeeds when a transient sharing lock is held briefly and released.
+    const auto renamed2 = base / L"clip_final_2";
+    HANDLE lock_h = CreateFileW((final_dir / L"frames.jsonl").c_str(), GENERIC_READ, 0, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(lock_h != INVALID_HANDLE_VALUE);
+    std::thread releaser([lock_h] {
+        Sleep(120);
+        CloseHandle(lock_h);
+    });
+    ec.clear();
+    CHECK(dr::rename_with_retry(final_dir, renamed2, ec));
+    CHECK(!ec && std::filesystem::is_regular_file(renamed2 / L"frames.jsonl"));
+    releaser.join();
+
+    CloseHandle(read_h);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hProcess);
+    std::filesystem::remove_all(base, ec);
 }
 
 } // namespace
@@ -837,6 +979,7 @@ int main(int argc, char**) {
         test_frame_inbox_and_fitter();
         test_shared_log_ring();
         test_depth_selection_and_config_atomics();
+        test_spawn_handle_isolation_and_rename_retry();
         if (argc > 1) return 0;
         const auto ffmpeg = dr::VideoEncoder::find_ffmpeg();
         if (ffmpeg.empty()) {
